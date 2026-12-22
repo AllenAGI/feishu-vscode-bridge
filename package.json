@@ -1,0 +1,364 @@
+{
+  "name": "agent-feishu-bridge",
+  "displayName": "Agent 飞书桥 (Feishu Bridge)",
+  "description": "飞书 ↔ VS Code 双向通信：在飞书里派发 Agent 任务到 VS Code 工作区并实时回传状态；在 VS Code / 命令行把状态提醒推送到飞书。",
+  "version": "0.13.0",
+  "publisher": "allen-local",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.94.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "feishu",
+    "lark",
+    "agent",
+    "claude",
+    "codex",
+    "task"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "agentFeishuBridge.takeover",
+        "title": "飞书桥: 把飞书连接切到本窗口（切换主窗口）",
+        "category": "飞书桥"
+      },
+      {
+        "command": "agentFeishuBridge.setupQr",
+        "title": "飞书桥: 扫码创建飞书应用（推荐）",
+        "category": "飞书桥"
+      },
+      {
+        "command": "agentFeishuBridge.configure",
+        "title": "飞书桥: 配置飞书应用",
+        "category": "飞书桥"
+      },
+      {
+        "command": "agentFeishuBridge.sendMessage",
+        "title": "飞书桥: 发送消息到飞书",
+        "category": "飞书桥",
+        "icon": "$(send)"
+      },
+      {
+        "command": "agentFeishuBridge.newTask",
+        "title": "飞书桥: 新建 Agent 任务",
+        "category": "飞书桥",
+        "icon": "$(add)"
+      },
+      {
+        "command": "agentFeishuBridge.testConnection",
+        "title": "飞书桥: 测试连接",
+        "category": "飞书桥"
+      },
+      {
+        "command": "agentFeishuBridge.restart",
+        "title": "飞书桥: 重启连接",
+        "category": "飞书桥"
+      },
+      {
+        "command": "agentFeishuBridge.showStatus",
+        "title": "飞书桥: 显示状态",
+        "category": "飞书桥"
+      },
+      {
+        "command": "agentFeishuBridge.showLog",
+        "title": "飞书桥: 打开日志",
+        "category": "飞书桥"
+      },
+      {
+        "command": "agentFeishuBridge.refresh",
+        "title": "刷新",
+        "category": "飞书桥",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "agentFeishuBridge.simulateMessage",
+        "title": "飞书桥: 模拟收到飞书消息（mock 模式）",
+        "category": "飞书桥"
+      },
+      {
+        "command": "agentFeishuBridge.task.open",
+        "title": "查看任务详情",
+        "category": "飞书桥",
+        "icon": "$(output)"
+      },
+      {
+        "command": "agentFeishuBridge.task.stop",
+        "title": "停止任务",
+        "category": "飞书桥",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "agentFeishuBridge.task.retry",
+        "title": "重试任务",
+        "category": "飞书桥",
+        "icon": "$(debug-restart)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agentFeishuBridge",
+          "title": "飞书桥",
+          "icon": "media/feishu.svg"
+        }
+      ]
+    },
+    "views": {
+      "agentFeishuBridge": [
+        {
+          "id": "agentFeishuBridge.tasks",
+          "name": "任务与状态"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "agentFeishuBridge.newTask",
+          "when": "view == agentFeishuBridge.tasks",
+          "group": "navigation@1"
+        },
+        {
+          "command": "agentFeishuBridge.sendMessage",
+          "when": "view == agentFeishuBridge.tasks",
+          "group": "navigation@2"
+        },
+        {
+          "command": "agentFeishuBridge.refresh",
+          "when": "view == agentFeishuBridge.tasks",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "agentFeishuBridge.task.open",
+          "when": "view == agentFeishuBridge.tasks && viewItem =~ /^task/",
+          "group": "inline@1"
+        },
+        {
+          "command": "agentFeishuBridge.task.stop",
+          "when": "view == agentFeishuBridge.tasks && viewItem == taskRunning",
+          "group": "inline@2"
+        },
+        {
+          "command": "agentFeishuBridge.task.retry",
+          "when": "view == agentFeishuBridge.tasks && viewItem == taskFinished",
+          "group": "inline@2"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "agentFeishuBridge.task.open",
+          "when": "false"
+        },
+        {
+          "command": "agentFeishuBridge.task.stop",
+          "when": "false"
+        },
+        {
+          "command": "agentFeishuBridge.task.retry",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Agent 飞书桥",
+      "properties": {
+        "feishuBridge.transport": {
+          "type": "string",
+          "enum": [
+            "openapi",
+            "mock"
+          ],
+          "enumDescriptions": [
+            "通过飞书开放平台长连接收发消息（需要 App ID / App Secret）",
+            "本地模拟模式：不连飞书，把发出的卡片写到日志文件，用于开发与测试"
+          ],
+          "default": "openapi",
+          "description": "通信方式"
+        },
+        "feishuBridge.domain": {
+          "type": "string",
+          "enum": [
+            "feishu",
+            "lark"
+          ],
+          "default": "feishu",
+          "description": "飞书开放平台域名：国内飞书选 feishu，国际版 Lark 选 lark"
+        },
+        "feishuBridge.appId": {
+          "type": "string",
+          "default": "",
+          "description": "飞书自建应用的 App ID（cli_ 开头）。App Secret 通过命令「飞书桥: 配置飞书应用」保存到 VS Code SecretStorage。"
+        },
+        "feishuBridge.allowedOpenIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "允许通过飞书派发任务的用户 open_id 列表（建议只填自己的）。留空时，给机器人发消息会回复你的 open_id。"
+        },
+        "feishuBridge.defaultReceiveId": {
+          "type": "string",
+          "default": "",
+          "description": "主动推送通知（CLI notify、任务完成等）的默认接收者。留空则使用 allowedOpenIds 里的第一个用户。"
+        },
+        "feishuBridge.defaultReceiveIdType": {
+          "type": "string",
+          "enum": [
+            "open_id",
+            "chat_id",
+            "user_id",
+            "email"
+          ],
+          "default": "open_id",
+          "description": "defaultReceiveId 的类型"
+        },
+        "feishuBridge.agent": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "codex",
+            "custom"
+          ],
+          "enumDescriptions": [
+            "Claude Code CLI（claude -p --output-format stream-json）",
+            "Codex CLI（codex exec --json）",
+            "自定义命令（使用 customCommand / customArgs）"
+          ],
+          "default": "claude",
+          "description": "默认使用的 Agent"
+        },
+        "feishuBridge.customCommand": {
+          "type": "string",
+          "default": "claude",
+          "description": "自定义 Agent 的可执行文件"
+        },
+        "feishuBridge.customArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "-p",
+            "{prompt}",
+            "--output-format",
+            "stream-json",
+            "--verbose"
+          ],
+          "description": "自定义 Agent 的参数模板。支持占位符 {prompt}、{workspace}、{taskId}；如果没有任何参数包含 {prompt}，会把任务文本追加到末尾。"
+        },
+        "feishuBridge.maxConcurrentTasks": {
+          "type": "number",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "同时运行的 Agent 任务数上限，其余任务排队"
+        },
+        "feishuBridge.taskTimeoutMinutes": {
+          "type": "number",
+          "default": 60,
+          "minimum": 1,
+          "description": "单个任务超时时间（分钟），超时后终止进程"
+        },
+        "feishuBridge.progressIntervalSeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "description": "任务运行中更新飞书卡片的最小间隔（秒），避免触发飞书接口限流"
+        },
+        "feishuBridge.maxResultChars": {
+          "type": "number",
+          "default": 2500,
+          "minimum": 200,
+          "description": "飞书卡片里展示的结果摘要最大字符数（完整输出保存在任务日志里）"
+        },
+        "feishuBridge.allowGroupChats": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否允许群聊里 @机器人 派发任务（仍受 allowedOpenIds 限制）"
+        },
+        "feishuBridge.apiPort": {
+          "type": "number",
+          "default": 17766,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "本地 HTTP API 端口（供 feishu-bridge 命令行调用），仅监听 127.0.0.1"
+        },
+        "feishuBridge.notifyVsCodeTaskEvents": {
+          "type": "string",
+          "enum": [
+            "off",
+            "failures",
+            "all"
+          ],
+          "enumDescriptions": [
+            "不通知",
+            "仅在 VS Code 任务失败时通知飞书",
+            "VS Code 任务开始和结束都通知飞书"
+          ],
+          "default": "failures",
+          "description": "VS Code 自带任务（tasks.json / 终端任务）状态变化时是否推送到飞书"
+        },
+        "feishuBridge.profile": {
+          "type": "string",
+          "default": "",
+          "description": "窗口 profile（可选，进阶用法）。默认留空：同一 profile 下的所有 VS Code 窗口共享同一个机器人，窗口自动注册、任务按工作区路由到对应窗口执行。填了 profile 则各 profile 独立（数据在 ~/.feishu-vscode-bridge-<profile>/，各用各的飞书应用凭证/机器人/任务队列/端口）。也可用环境变量 FEISHU_BRIDGE_PROFILE。"
+        },
+        "feishuBridge.keepSessionHistory": {
+          "type": "boolean",
+          "default": true,
+          "description": "按「飞书会话/话题 + 工作区 + Agent」记住 Claude/Codex 的会话 id，后续任务自动 --resume 续接上下文；在飞书里发 /new 可清除当前工作区的历史，/session 查看当前会话。"
+        },
+        "feishuBridge.requireMentionInGroup": {
+          "type": "boolean",
+          "default": true,
+          "description": "群聊里是否必须 @机器人 才响应。设为 false 后，群里（需 allowGroupChats=true 且发送者在 allowedOpenIds 中）所有消息都会处理；需要飞书应用开通「获取群组中所有消息」权限（im:message.group_msg）并发布版本。"
+        },
+        "feishuBridge.notifyChatIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "额外接收 VS Code / 命令行任务进度卡片和通知的群 chat_id（oc_ 开头）或 open_id 列表；也可以在群里发 /notify on 自动把当前群加入。"
+        },
+        "feishuBridge.transcribeVoice": {
+          "type": "boolean",
+          "default": true,
+          "description": "收到飞书语音消息时，本地用 faster-whisper 转写成文字再执行（支持说「切换到 codex」「切换到 sample studio 工作区」「新会话」「接入会话」等语音指令）。关闭后语音消息会提示只支持文本。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node tests/run.mjs",
+    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.78.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/vscode": "^1.94.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^6.0.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AllenAGI/feishu-vscode-bridge.git"
+  }
+}

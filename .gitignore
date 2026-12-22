@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.vsix
+*.log
+.env
+.env.*
+coverage/
+.vscode-test/
+tmp/
+.DS_Store

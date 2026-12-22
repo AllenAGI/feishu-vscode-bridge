@@ -1,0 +1,126 @@
+export interface ParsedAgentLine {
+  kind: 'progress' | 'result' | 'error' | 'text' | 'log';
+  text?: string;
+  isError?: boolean;
+  /** A candidate final message that may be overwritten by later lines. */
+  finalText?: string;
+  /** Agent session/thread id reported in init/start events (Claude session_id, Codex thread_id). */
+  sessionId?: string;
+}
+
+function basename(p: string): string {
+  const parts = p.split(/[\\/]/);
+  return parts[parts.length - 1] || p;
+}
+
+function toolSummary(name: unknown, input: unknown): string {
+  if (!input || typeof input !== 'object') return '';
+  const obj = input as Record<string, unknown>;
+  if (name === 'Bash' && typeof obj.command === 'string') {
+    return `：${obj.command.replace(/\s+/g, ' ').slice(0, 90)}`;
+  }
+  if (typeof obj.file_path === 'string') return `：${basename(obj.file_path)}`;
+  if (typeof obj.path === 'string') return `：${basename(obj.path)}`;
+  if (typeof obj.pattern === 'string') return `：${obj.pattern}`;
+  if (typeof obj.query === 'string') return `：${obj.query}`;
+  return '';
+}
+
+/** Claude Code `-p --output-format stream-json --verbose` line parser. */
+export function parseClaudeLine(line: string): ParsedAgentLine {
+  const trimmed = line.trim();
+  if (!trimmed) return { kind: 'log' };
+  let o: any;
+  try {
+    o = JSON.parse(trimmed);
+  } catch {
+    return { kind: 'text', text: trimmed };
+  }
+  if (!o || typeof o !== 'object') return { kind: 'log' };
+
+  if (o.type === 'assistant') {
+    const blocks = Array.isArray(o.message?.content) ? o.message.content : [];
+    const parts: string[] = [];
+    for (const b of blocks) {
+      if (b?.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+        parts.push(b.text.trim());
+      } else if (b?.type === 'tool_use') {
+        parts.push(`🔧 ${b.name ?? 'tool'}${toolSummary(b.name, b.input)}`);
+      }
+    }
+    if (parts.length) return { kind: 'progress', text: parts.join('\n') };
+    return { kind: 'log' };
+  }
+  if (o.type === 'result') {
+    const text = typeof o.result === 'string' ? o.result : '';
+    const out: ParsedAgentLine = { kind: 'result', text, isError: !!o.is_error };
+    if (typeof o.session_id === 'string' && o.session_id) out.sessionId = o.session_id;
+    return out;
+  }
+  if (o.type === 'system' && o.subtype === 'init') {
+    const out: ParsedAgentLine = {
+      kind: 'progress',
+      text: `会话已启动${o.model ? `（${o.model}）` : ''}`,
+    };
+    if (typeof o.session_id === 'string' && o.session_id) out.sessionId = o.session_id;
+    return out;
+  }
+  if (o.type === 'error') {
+    const text = typeof o.message === 'string' ? o.message : typeof o.error === 'string' ? o.error : trimmed;
+    return { kind: 'error', text };
+  }
+  return { kind: 'log' };
+}
+
+/** Codex CLI `codex exec --json` line parser. */
+export function parseCodexLine(line: string): ParsedAgentLine {
+  const trimmed = line.trim();
+  if (!trimmed) return { kind: 'log' };
+  let o: any;
+  try {
+    o = JSON.parse(trimmed);
+  } catch {
+    return { kind: 'text', text: trimmed };
+  }
+  if (!o || typeof o !== 'object') return { kind: 'log' };
+
+  if (o.type === 'thread.started') {
+    const out: ParsedAgentLine = { kind: 'progress', text: '会话已启动' };
+    if (typeof o.thread_id === 'string' && o.thread_id) out.sessionId = o.thread_id;
+    return out;
+  }
+  if (o.type === 'turn.started') return { kind: 'log' };
+  if (o.type === 'item.started' || o.type === 'item.updated' || o.type === 'item.completed') {
+    const item = o.item ?? {};
+    if (item.type === 'agent_message' && typeof item.text === 'string' && item.text.trim()) {
+      return { kind: 'progress', text: item.text.trim(), finalText: item.text.trim() };
+    }
+    if (item.type === 'command_execution' && o.type === 'item.started' && typeof item.command === 'string') {
+      return { kind: 'progress', text: `🔧 ${String(item.command).replace(/\s+/g, ' ').slice(0, 100)}` };
+    }
+    if (item.type === 'reasoning') return { kind: 'log' };
+    return { kind: 'log' };
+  }
+  if (o.type === 'turn.completed') return { kind: 'log' };
+  if (o.type === 'turn.failed' || o.type === 'error') {
+    const msg = o.message ?? o.error?.message ?? o.error ?? trimmed;
+    return { kind: 'error', text: typeof msg === 'string' ? msg : JSON.stringify(msg).slice(0, 500) };
+  }
+  return { kind: 'log' };
+}
+
+export function parseAgentLine(agent: string, line: string): ParsedAgentLine {
+  if (agent === 'claude') return parseClaudeLine(line);
+  if (agent === 'codex') return parseCodexLine(line);
+  // Custom agents: accept either Claude/Codex style JSON or plain text.
+  const trimmed = line.trim();
+  if (!trimmed) return { kind: 'log' };
+  if (trimmed.startsWith('{')) {
+    const parsed = parseClaudeLine(trimmed);
+    if (parsed.kind !== 'text' && parsed.kind !== 'log') return parsed;
+    const codex = parseCodexLine(trimmed);
+    if (codex.kind !== 'log' && codex.kind !== 'text') return codex;
+    return { kind: 'text', text: trimmed };
+  }
+  return { kind: 'text', text: trimmed };
+}

@@ -1,0 +1,615 @@
+import type { SendTarget, Task, TaskStatus, WorkspaceInfo } from './types.ts';
+import { formatClock, formatDuration, firstLine, truncate } from './util.ts';
+
+export type CardTemplate = 'blue' | 'wathet' | 'green' | 'yellow' | 'orange' | 'red' | 'grey' | 'purple' | 'indigo';
+
+export function statusMeta(status: TaskStatus): { emoji: string; label: string; template: CardTemplate } {
+  switch (status) {
+    case 'queued':
+      return { emoji: '⏳', label: '排队中', template: 'grey' };
+    case 'running':
+      return { emoji: '🟡', label: '运行中', template: 'blue' };
+    case 'succeeded':
+      return { emoji: '✅', label: '任务完成', template: 'green' };
+    case 'failed':
+      return { emoji: '❌', label: '任务失败', template: 'red' };
+    case 'stopped':
+      return { emoji: '⏹', label: '已停止', template: 'grey' };
+    default:
+      return { emoji: '❔', label: String(status), template: 'grey' };
+  }
+}
+
+export function statusEmoji(status: TaskStatus): string {
+  return statusMeta(status).emoji;
+}
+
+function baseCard(template: CardTemplate, title: string, elements: object[]): object {
+  return {
+    config: {
+      wide_screen_mode: true,
+      update_multi: true,
+    },
+    header: {
+      template,
+      title: { tag: 'plain_text', content: title },
+    },
+    elements,
+  };
+}
+
+interface ButtonSpec {
+  text: string;
+  type?: 'default' | 'primary' | 'danger';
+  act: string;
+  taskId?: number;
+  /** Extra fields merged into the callback value. */
+  value?: Record<string, unknown>;
+}
+
+function actionRow(buttons: ButtonSpec[]): object {
+  return {
+    tag: 'action',
+    actions: buttons.map((b) => ({
+      tag: 'button',
+      text: { tag: 'plain_text', content: b.text },
+      type: b.type ?? 'default',
+      value: {
+        act: b.act,
+        ...(b.taskId !== undefined ? { taskId: b.taskId } : {}),
+        ...(b.value ?? {}),
+      },
+    })),
+  };
+}
+
+const LATEX_SYMBOLS: Record<string, string> = {
+  times: '×',
+  cdot: '·',
+  div: '÷',
+  pm: '±',
+  mp: '∓',
+  leq: '≤',
+  le: '≤',
+  geq: '≥',
+  ge: '≥',
+  neq: '≠',
+  ne: '≠',
+  approx: '≈',
+  equiv: '≡',
+  propto: '∝',
+  infty: '∞',
+  partial: '∂',
+  nabla: '∇',
+  sum: 'Σ',
+  prod: '∏',
+  int: '∫',
+  oint: '∮',
+  to: '→',
+  rightarrow: '→',
+  leftarrow: '←',
+  Rightarrow: '⇒',
+  Leftarrow: '⇐',
+  cdots: '⋯',
+  ldots: '…',
+  dots: '…',
+  alpha: 'α',
+  beta: 'β',
+  gamma: 'γ',
+  delta: 'δ',
+  epsilon: 'ε',
+  varepsilon: 'ε',
+  zeta: 'ζ',
+  eta: 'η',
+  theta: 'θ',
+  vartheta: 'ϑ',
+  iota: 'ι',
+  kappa: 'κ',
+  lambda: 'λ',
+  mu: 'μ',
+  nu: 'ν',
+  xi: 'ξ',
+  pi: 'π',
+  rho: 'ρ',
+  sigma: 'σ',
+  tau: 'τ',
+  upsilon: 'υ',
+  phi: 'φ',
+  varphi: 'φ',
+  chi: 'χ',
+  psi: 'ψ',
+  omega: 'ω',
+  Gamma: 'Γ',
+  Delta: 'Δ',
+  Theta: 'Θ',
+  Lambda: 'Λ',
+  Xi: 'Ξ',
+  Pi: 'Π',
+  Sigma: 'Σ',
+  Phi: 'Φ',
+  Psi: 'Ψ',
+  Omega: 'Ω',
+};
+
+function latexToText(input: string): string {
+  let s = input;
+  for (let i = 0; i < 3; i += 1) {
+    s = s.replace(/\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, '($1)/($2)');
+  }
+  s = s.replace(/\\sqrt\s*\{([^{}]*)\}/g, '√($1)');
+  s = s.replace(/\\(?:text|mathrm|mathbf|mathit|operatorname|boldsymbol|vec|bar|hat)\s*\{([^{}]*)\}/g, '$1');
+  s = s.replace(/\\(?:left|right|big|Big|bigg|Bigg)\b/g, '');
+  s = s.replace(/\\[A-Za-z]+/g, (m) => LATEX_SYMBOLS[m.slice(1)] ?? '');
+  s = s.replace(/\\[,;:! ]/g, ' ');
+  s = s.replace(/\\\\/g, '; ');
+  s = s.replace(/\\/g, '');
+  s = s.replace(/\^\{([^{}]*)\}/g, '^($1)').replace(/_\{([^{}]*)\}/g, '_($1)');
+  return s.replace(/[ \t]+/g, ' ').trim();
+}
+
+function mathSpan(raw: string): string {
+  const text = latexToText(raw);
+  if (!text) return '';
+  return /[\\^_{}|<>]/.test(text) ? `\`${text.replace(/`/g, "'")}\`` : text;
+}
+
+function splitTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split(/(?<!\\)\|/)
+    .map((c) => c.trim().replace(/\\\|/g, '|'));
+}
+
+/** Turn GFM pipe tables into bullet lists that Feishu card markdown can actually display. */
+function convertTables(lines: string[]): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const next = lines[i + 1] ?? '';
+    const headerRow = line.includes('|') && /^\s*\|?\s*:?-{2,}/.test(next) && next.includes('-');
+    if (headerRow) {
+      const headers = splitTableRow(line);
+      let j = i + 2;
+      const rows: string[][] = [];
+      while (j < lines.length && lines[j].trim() && lines[j].includes('|')) {
+        rows.push(splitTableRow(lines[j]));
+        j += 1;
+      }
+      if (!rows.length) {
+        out.push(line);
+        i = j;
+        continue;
+      }
+      for (const row of rows) {
+        const parts: string[] = [];
+        for (let c = 0; c < row.length; c += 1) {
+          const value = row[c] ?? '';
+          if (!value) continue;
+          const header = headers[c] ?? '';
+          parts.push(header ? `**${header}**：${value}` : value);
+        }
+        if (parts.length) out.push(`- ${parts.join(' · ')}`);
+      }
+      out.push('');
+      i = j;
+      continue;
+    }
+    out.push(line);
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Make assistant markdown render cleanly in Feishu cards:
+ * - pipe tables → bullet lists (Feishu cards don't render tables)
+ * - LaTeX math ($...$, $$...$$, \(...\), \[...\]) → readable plain/unicode text
+ * - markdown headings / horizontal rules → bold / line
+ * Fenced code blocks are left untouched.
+ */
+export function sanitizeFeishuMarkdown(text: string): string {
+  if (!text) return '';
+  const parts = text.split(/(```[\s\S]*?```)/g);
+  return parts
+    .map((part) => {
+      if (part.startsWith('```')) return part;
+      let t = part;
+      t = t.replace(/\$\$([\s\S]+?)\$\$/g, (_m, math: string) => `\n${mathSpan(math)}\n`);
+      t = t.replace(/\\\[([\s\S]+?)\\\]/g, (_m, math: string) => `\n${mathSpan(math)}\n`);
+      t = t.replace(/\\\(([\s\S]+?)\\\)/g, (_m, math: string) => mathSpan(math));
+      t = t.replace(/(?<![\\$])\$(?!\$)([^$\n]+?)\$(?!\$)/g, (match, math: string) => {
+        const inner = String(math).trim();
+        if (!/[\\^_{}=<>]/.test(inner)) return match; // likely currency
+        return mathSpan(inner);
+      });
+      t = t.replace(/^\s{0,3}#{1,6}\s+(.+?)\s*#*$/gm, '**$1**');
+      t = t.replace(/^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/gm, '────────');
+      return convertTables(t.split('\n')).join('\n');
+    })
+    .join('');
+}
+
+export interface TaskCardOptions {
+  maxResultChars?: number;
+  /** Render the expanded log view instead of the compact status view. */
+  logView?: boolean;
+  logText?: string;
+  queuedAhead?: number;
+}
+
+export function taskCard(task: Task, opts: TaskCardOptions = {}): object {
+  const maxResultChars = opts.maxResultChars ?? 2500;
+  const meta = statusMeta(task.status);
+  const durationEnd = task.endedAt ?? Date.now();
+  const duration = task.startedAt ? formatDuration(durationEnd - task.startedAt) : '-';
+
+  if (opts.logView) {
+    const logText = truncate(opts.logText ?? '（暂无日志）', 3500).replace(/```/g, '`\u200b``');
+    return baseCard('wathet', `📜 任务 #${task.id} 日志`, [
+      {
+        tag: 'markdown',
+        content: `**${meta.emoji} ${meta.label}** · ${task.workspaceName} · ${task.agent}\n\`\`\`\n${logText}\n\`\`\``,
+      },
+      actionRow([
+        { text: '返回任务', type: 'primary', act: 'status', taskId: task.id },
+        ...(task.status === 'running' || task.status === 'queued'
+          ? [{ text: '停止任务', type: 'danger' as const, act: 'stop', taskId: task.id }]
+          : [{ text: '重试', act: 'retry', taskId: task.id }]),
+      ]),
+    ]);
+  }
+
+  const lines: string[] = [];
+  lines.push(`**任务**：${truncate(task.prompt.replace(/\s+/g, ' ').trim(), 600)}`);
+  lines.push(`**工作区**：${task.workspaceName}（\`${task.workspace}\`）`);
+  lines.push(`**Agent**：\`${task.agent}\` · **来源**：${task.source === 'feishu' ? '飞书' : task.source === 'cli' ? '命令行' : 'VS Code'}`);
+
+  if (task.status === 'queued') {
+    const ahead = opts.queuedAhead ?? 0;
+    lines.push(`**状态**：⏳ 排队中${ahead > 0 ? `（前面还有 ${ahead} 个任务）` : ''}`);
+  } else if (task.status === 'running') {
+    lines.push(`**状态**：🟡 运行中 · 已运行 ${duration}`);
+    lines.push('');
+    lines.push(`**当前进度**`);
+    const steps = Array.isArray(task.steps) ? task.steps.slice(-6) : [];
+    if (steps.length) {
+      for (let i = 0; i < steps.length; i += 1) {
+        const latest = i === steps.length - 1;
+        const line = truncate(sanitizeFeishuMarkdown(steps[i]).replace(/\s+/g, ' ').trim(), 180);
+        lines.push(latest ? `🔄 **${line}**` : `· ${line}`);
+      }
+    } else {
+      lines.push(truncate(sanitizeFeishuMarkdown((task.progress || '运行中…').trim()), 800));
+    }
+  } else if (task.status === 'succeeded') {
+    lines.push(`**状态**：✅ 完成 · 耗时 ${duration} · ${formatClock(task.endedAt)}`);
+    lines.push('');
+    lines.push(`**结果**`);
+    const result = sanitizeFeishuMarkdown((task.result || '(无输出)').trim());
+    lines.push(truncate(result, maxResultChars));
+    if (result.length > maxResultChars) {
+      lines.push(`\n_结果已截断，在飞书发送 \`/log ${task.id}\` 查看完整日志。_`);
+    }
+  } else if (task.status === 'failed') {
+    lines.push(`**状态**：❌ 失败 · 耗时 ${duration} · ${formatClock(task.endedAt)}`);
+    lines.push('');
+    lines.push(`**错误**`);
+    lines.push(truncate(sanitizeFeishuMarkdown((task.error || '未知错误').trim()), Math.max(800, maxResultChars)));
+    if (task.result) {
+      lines.push('');
+      lines.push(`**部分输出**`);
+      lines.push(
+        truncate(sanitizeFeishuMarkdown(task.result.trim()), Math.max(400, Math.floor(maxResultChars / 2))),
+      );
+    }
+  } else if (task.status === 'stopped') {
+    lines.push(`**状态**：⏹ 已停止 · 耗时 ${duration}`);
+    if (task.progress) {
+      lines.push(`**停止前进度**：${truncate(task.progress, 300)}`);
+    }
+  }
+
+  const elements: object[] = [{ tag: 'markdown', content: lines.join('\n') }];
+  if (task.status === 'running' || task.status === 'queued') {
+    elements.push(
+      actionRow([
+        { text: '停止', type: 'danger', act: 'stop', taskId: task.id },
+        { text: '查看日志', act: 'log', taskId: task.id },
+      ]),
+    );
+  } else {
+    elements.push(
+      actionRow([
+        { text: '重试', type: 'primary', act: 'retry', taskId: task.id },
+        { text: '查看日志', act: 'log', taskId: task.id },
+      ]),
+    );
+  }
+  elements.push({
+    tag: 'note',
+    elements: [
+      {
+        tag: 'plain_text',
+        content: `任务 #${task.id} · 创建于 ${formatClock(task.createdAt)}${task.sessionId ? ` · 会话 ${task.sessionId.slice(0, 8)}…` : ''}`,
+      },
+    ],
+  });
+  return baseCard(meta.template, `${meta.emoji} ${meta.label} · 任务 #${task.id}`, elements);
+}
+
+export function logCard(task: Task, logText: string): object {
+  return taskCard(task, { logView: true, logText });
+}
+
+export function helpCard(prefix = '/'): object {
+  const content = [
+    '**直接发任意文字**：派发一个 Agent 任务到当前工作区（默认工作区可在 `/ws` 切换）。',
+    '',
+    '**命令**',
+    `- \`${prefix}help\` 显示本帮助`,
+    `- \`${prefix}id\` 查看你的 open_id / chat_id`,
+    `- \`${prefix}status\` 查看连接、工作区与任务概况`,
+    `- \`${prefix}panel\` 快捷切换面板：点按钮切换 Agent / 工作区 / 新会话 / 接入会话（也可直接发 \`codex\`、\`claude\`、工作区名 来回切）`,
+    `- \`${prefix}ws\` 打开快捷切换面板；\`${prefix}ws <序号|名称>\` 切换当前会话的工作区`,
+    `- \`${prefix}agent\` 打开快捷切换面板；\`${prefix}agent claude|codex|custom\` 切换`,
+    `- \`${prefix}session\` 查看当前工作区记住的 Agent 会话；\`${prefix}new\` 清除历史、开启新会话`,
+    `- \`${prefix}list\` 最近 10 个任务`,
+    `- \`${prefix}log [任务号]\` 查看任务日志`,
+    `- \`${prefix}new\` 清除当前会话的历史上下文（新开对话）`,
+    `- \`${prefix}adopt\` 接入本机已有的 Claude / Codex 会话（如 VS Code 里刚开始的对话）；\`${prefix}adopt <会话ID>\` 直接指定`,
+    `- \`${prefix}notify\` 查看/开关：VS Code 和命令行发起的任务进度是否也通知到本群（\`/notify on\` / \`/notify off\`）`,
+    `- \`${prefix}stop [任务号]\` 停止任务（不写任务号则停止全部）`,
+    `- \`${prefix}retry <任务号>\` 重新执行任务`,
+    '',
+    '任务运行中会实时更新卡片；完成后自动推送结果，可直接在卡片上点「停止 / 重试 / 查看日志」。',
+    '',
+    '🎙️ 也支持发**语音消息**（本地转写成文字）：可直接说「切换到 codex」「切到 sample studio 工作区」「新会话」「接入会话」「停止任务」或直接说任务内容。',
+  ].join('\n');
+  return baseCard('indigo', '🤖 Agent 飞书桥 · 使用帮助', [{ tag: 'markdown', content }]);
+}
+
+export function textCard(title: string, markdown: string, template: CardTemplate = 'blue'): object {
+  return baseCard(template, title, [{ tag: 'markdown', content: markdown }]);
+}
+
+export function unauthorizedCard(openId: string): object {
+  return textCard(
+    '⛔ 未授权',
+    [
+      '你还没有被允许通过飞书派发任务。',
+      '',
+      `你的 open_id：\`${openId || '未知'}\``,
+      '',
+      '请把上面的 open_id 加入 VS Code 设置 `feishuBridge.allowedOpenIds`（或运行命令「飞书桥: 配置飞书应用」），然后再发一次消息。',
+    ].join('\n'),
+    'red',
+  );
+}
+
+export interface StatusCardInfo {
+  transportKind: string;
+  state: string;
+  stateDetail?: string;
+  workspaces: WorkspaceInfo[];
+  currentWorkspace?: string;
+  agent: string;
+  running: number;
+  queued: number;
+  recentTasks: Task[];
+  apiPort?: number;
+  mock?: boolean;
+}
+
+const STATE_LABEL: Record<string, string> = {
+  connected: '✅ 已连接',
+  connecting: '🔄 连接中',
+  error: '❌ 连接异常',
+  unconfigured: '⚪ 未配置',
+  stopped: '⏹ 已停止',
+  mock: '🧪 模拟模式（不连飞书）',
+};
+
+export function stateLabel(state: string): string {
+  return STATE_LABEL[state] ?? state;
+}
+
+export function statusCard(info: StatusCardInfo): object {
+  const wsLines = info.workspaces.length
+    ? info.workspaces.map((w) => `- ${w.name}${info.currentWorkspace === w.path ? '（当前）' : ''} · \`${w.path}\``).join('\n')
+    : '- （VS Code 未打开文件夹）';
+  const recent = info.recentTasks.slice(0, 5);
+  const recentLines = recent.length
+    ? recent.map((t) => `- #${t.id} ${statusEmoji(t.status)} ${truncate(firstLine(t.prompt, 50), 50)}`).join('\n')
+    : '- （暂无）';
+  const content = [
+    `**连接**：${stateLabel(info.state)}（${info.transportKind}）${info.stateDetail ? ` · ${truncate(info.stateDetail, 200)}` : ''}`,
+    `**默认 Agent**：\`${info.agent}\``,
+    `**任务**：运行中 ${info.running} · 排队 ${info.queued}`,
+    ...(info.apiPort ? [`**CLI API**：\`http://127.0.0.1:${info.apiPort}\``] : []),
+    '',
+    '**工作区**',
+    wsLines,
+    '',
+    '**最近任务**',
+    recentLines,
+  ].join('\n');
+  return baseCard('blue', '📊 Agent 飞书桥 · 状态', [{ tag: 'markdown', content }]);
+}
+
+export function listCard(tasks: Task[]): object {
+  if (!tasks.length) {
+    return textCard('📋 任务列表', '还没有任务。直接发一段文字给机器人即可派发任务。', 'grey');
+  }
+  const lines = tasks.map((t) => {
+    const meta = statusMeta(t.status);
+    const duration = t.startedAt ? formatDuration((t.endedAt ?? Date.now()) - t.startedAt) : '-';
+    return `**#${t.id}** ${meta.emoji} ${meta.label} · \`${t.agent}\` · ${t.workspaceName} · ${duration}\n　${truncate(firstLine(t.prompt, 70), 70)}`;
+  });
+  return baseCard('blue', `📋 最近任务（${tasks.length}）`, [
+    { tag: 'markdown', content: lines.join('\n') },
+    { tag: 'note', elements: [{ tag: 'plain_text', content: '发送 /log <任务号> 查看日志 · /retry <任务号> 重试 · /stop <任务号> 停止' }] },
+  ]);
+}
+
+export interface AdoptCandidate {
+  sessionId: string;
+  title: string;
+  sourceLabel: string;
+  when: string;
+}
+
+export function adoptCard(params: {
+  workspaceName: string;
+  workspacePath: string;
+  agent: string;
+  scopeId: string;
+  sessions: AdoptCandidate[];
+}): object {
+  const cliLabel = params.agent === 'codex' ? 'Codex' : 'Claude';
+  const elements: object[] = [
+    {
+      tag: 'markdown',
+      content:
+        `工作区 **${params.workspaceName}**（\`${params.workspacePath}\`）\n` +
+        `当前 Agent：\`${params.agent}\`\n\n` +
+        `选一条最近的 ${cliLabel} 会话接入，之后在这里发消息就会续接它的上下文；也可以发送 \`/adopt <序号|会话ID>\`。`,
+    },
+  ];
+  params.sessions.forEach((s, i) => {
+    elements.push({
+      tag: 'markdown',
+      content: `**${i + 1}.** ${truncate(s.title, 90)}\n${s.sourceLabel} · ${s.when} · \`${s.sessionId.slice(0, 8)}…\``,
+    });
+    elements.push(
+      actionRow([
+        {
+          text: `接入 #${i + 1}`,
+          type: 'primary',
+          act: 'adopt',
+          value: {
+            sessionId: s.sessionId,
+            workspace: params.workspacePath,
+            agent: params.agent,
+            scopeId: params.scopeId,
+          },
+        },
+      ]),
+    );
+  });
+  elements.push({
+    tag: 'note',
+    elements: [
+      {
+        tag: 'plain_text',
+        content: '接入只记住会话 id；原会话继续在 VS Code / 终端可用。发 /new 可断开并新开会话',
+      },
+    ],
+  });
+  return baseCard('wathet', `📡 选择要接入的 ${cliLabel} 会话`, elements);
+}
+
+export interface PanelCardParams {
+  workspaces: Array<{ name: string; path: string }>;
+  currentWorkspacePath?: string;
+  agents: string[];
+  currentAgent: string;
+  sessionId?: string;
+  scopeId: string;
+}
+
+/** One-tap switch panel: buttons for Agent / workspace / session, patched in place. */
+export function panelCard(params: PanelCardParams): object {
+  const current = params.workspaces.find((w) => w.path === params.currentWorkspacePath);
+  const elements: object[] = [
+    {
+      tag: 'markdown',
+      content:
+        `**当前工作区**：${current ? `**${current.name}**` : '（未打开）'}\n` +
+        `**当前 Agent**：\`${params.currentAgent}\`\n` +
+        `**会话**：${params.sessionId ? `\`${params.sessionId.slice(0, 8)}…\`（继续上下文）` : '新会话（下个任务新建）'}\n\n` +
+        '点下面的按钮直接切换（卡片原地更新，可来回切）。也可以直接发 `claude` / `codex` / `custom` 或工作区名来切换。',
+    },
+    { tag: 'markdown', content: '**🤖 切换 Agent**' },
+  ];
+  elements.push(
+    actionRow(
+      params.agents.map((agent) => ({
+        text: `${agent === params.currentAgent ? '✅ ' : ''}${agent}`,
+        type: agent === params.currentAgent ? ('primary' as const) : ('default' as const),
+        act: 'panel',
+        value: { kind: 'agent', value: agent, scopeId: params.scopeId },
+      })),
+    ),
+  );
+  elements.push({ tag: 'markdown', content: '**📁 切换工作区**' });
+  const workspaces = params.workspaces;
+  if (!workspaces.length) {
+    elements.push({ tag: 'markdown', content: '（VS Code 当前没有打开任何项目文件夹）' });
+  } else {
+    for (let i = 0; i < workspaces.length; i += 3) {
+      const chunk = workspaces.slice(i, i + 3);
+      elements.push(
+        actionRow(
+          chunk.map((w) => ({
+            text: `${w.path === params.currentWorkspacePath ? '✅ ' : ''}${w.name.slice(0, 20)}`,
+            type: w.path === params.currentWorkspacePath ? ('primary' as const) : ('default' as const),
+            act: 'panel',
+            value: { kind: 'workspace', value: w.path, scopeId: params.scopeId },
+          })),
+        ),
+      );
+    }
+  }
+  elements.push({ tag: 'markdown', content: '**🧵 会话**' });
+  elements.push(
+    actionRow([
+      {
+        text: '📡 接入会话',
+        act: 'panel',
+        value: { kind: 'adoptList', scopeId: params.scopeId },
+      },
+      {
+        text: '🆕 新会话',
+        act: 'panel',
+        value: { kind: 'newSession', scopeId: params.scopeId },
+      },
+    ]),
+  );
+  elements.push({
+    tag: 'note',
+    elements: [
+      {
+        tag: 'plain_text',
+        content: 'Agent 飞书桥 · 快捷切换面板（发 /panel 随时打开）· 切换只影响当前聊天/话题',
+      },
+    ],
+  });
+  return baseCard('blue', '🎛 快捷切换', elements);
+}
+
+export function notifyCard(input: {
+  title: string;
+  body?: string;
+  level?: 'info' | 'success' | 'error' | 'warning';
+}): object {
+  const level = input.level ?? 'info';
+  const template: CardTemplate = level === 'success' ? 'green' : level === 'error' ? 'red' : level === 'warning' ? 'orange' : 'blue';
+  const emoji = level === 'success' ? '✅' : level === 'error' ? '❌' : level === 'warning' ? '⚠️' : '🔔';
+  const title = `${emoji} ${input.title || '来自 VS Code 的通知'}`;
+  const elements: object[] = [];
+  if (input.body) {
+    elements.push({ tag: 'markdown', content: truncate(sanitizeFeishuMarkdown(input.body), 3500) });
+  }
+  elements.push({
+    tag: 'note',
+    elements: [{ tag: 'plain_text', content: `Agent 飞书桥 · ${formatClock(Date.now())}` }],
+  });
+  return baseCard(template, title, elements);
+}
+
+export function targetLabel(target: SendTarget): string {
+  return `${target.receiveIdType}:${target.receiveId}`;
+}

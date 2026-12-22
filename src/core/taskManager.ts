@@ -1,0 +1,803 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as readline from 'node:readline';
+import { parseAgentLine } from './agentParsers.ts';
+import type { RemoteExecHandle, RemoteExecRequest } from './remoteExec.ts';
+import type { BridgeSettings, Task, TaskInput, TaskStatus, WorkspaceInfo } from './types.ts';
+import { ensureDirSync, tail, truncate, writeFileAtomicSync } from './util.ts';
+
+interface RunningEntry {
+  child?: ChildProcess;
+  killFn?: () => void;
+  killForceFn?: () => void;
+  timeoutTimer?: NodeJS.Timeout;
+  killTimer?: NodeJS.Timeout;
+  stdoutTail: string;
+  stderrTail: string;
+  finalText?: string;
+  errorText?: string;
+  resultIsError?: boolean;
+  spawnError?: string;
+  sessionId?: string;
+  finished: boolean;
+}
+
+export interface TaskManagerOptions {
+  dataDir: string;
+  getSettings: () => BridgeSettings;
+  getWorkspaces: () => WorkspaceInfo[];
+  log: (line: string) => void;
+  extraEnv?: () => Record<string, string>;
+  /** This window's id in the shared WindowAgent registry. */
+  localWindowId?: string;
+  /** Runs an agent process in another VS Code window (multi-window routing). */
+  execRemote?: (windowId: string, request: RemoteExecRequest) => RemoteExecHandle;
+}
+
+const MAX_STORED_TASKS = 300;
+
+export class TaskManager extends EventEmitter {
+  dataDir: string;
+  logsDir: string;
+  storeFile: string;
+  sessionsFile: string;
+  tasks: Task[] = [];
+  sessions = new Map<string, { sessionId: string; updatedAt: number; lastTaskId?: number }>();
+  nextId = 1;
+  running = new Map<number, RunningEntry>();
+  disposed = false;
+  private opts: TaskManagerOptions;
+  private lastProgressSave = 0;
+
+  constructor(opts: TaskManagerOptions) {
+    super();
+    this.opts = opts;
+    this.dataDir = opts.dataDir;
+    this.logsDir = path.join(opts.dataDir, 'logs');
+    this.storeFile = path.join(opts.dataDir, 'tasks.json');
+    this.sessionsFile = path.join(opts.dataDir, 'sessions.json');
+    ensureDirSync(this.logsDir);
+    this.loadSessions();
+    this.load();
+  }
+
+  private log(line: string): void {
+    this.opts.log(line);
+  }
+
+  private load(): void {
+    try {
+      const raw = fs.readFileSync(this.storeFile, 'utf8');
+      const data = JSON.parse(raw) as { nextId?: number; tasks?: Task[] };
+      if (Array.isArray(data.tasks)) {
+        this.tasks = data.tasks.filter((t) => t && typeof t.id === 'number');
+      }
+      this.nextId = Math.max(
+        Number(data.nextId) || 1,
+        ...this.tasks.map((t) => t.id + 1),
+        1,
+      );
+    } catch {
+      this.tasks = [];
+      this.nextId = 1;
+    }
+    let changed = false;
+    for (const task of this.tasks) {
+      if (task.status === 'running') {
+        task.status = 'failed';
+        task.interrupted = true;
+        task.endedAt = Date.now();
+        task.error = 'VS Code 重启或关闭，任务中断';
+        if (!task.logFile) task.logFile = path.join(this.logsDir, `task-${task.id}.log`);
+        changed = true;
+      }
+    }
+    // Backfill session ids for tasks created before session tracking existed (from their logs).
+    for (const task of this.tasks) {
+      if (task.sessionId || !task.logFile) continue;
+      try {
+        const fd = fs.openSync(task.logFile, 'r');
+        const buf = Buffer.alloc(64 * 1024);
+        const n = fs.readSync(fd, buf, 0, buf.length, 0);
+        fs.closeSync(fd);
+        const head = buf.toString('utf8', 0, n);
+        const match =
+          /"session_id"\s*:\s*"([A-Za-z0-9_-]{8,})"/.exec(head) ??
+          /"thread_id"\s*:\s*"([A-Za-z0-9_-]{8,})"/.exec(head);
+        if (match) {
+          task.sessionId = match[1];
+          changed = true;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    if (changed) this.saveNow();
+  }
+
+  private loadSessions(): void {
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.sessionsFile, 'utf8')) as Record<
+        string,
+        { sessionId?: string; updatedAt?: number; lastTaskId?: number }
+      >;
+      this.sessions.clear();
+      for (const [key, value] of Object.entries(raw ?? {})) {
+        if (value && typeof value.sessionId === 'string' && value.sessionId) {
+          this.sessions.set(key, {
+            sessionId: value.sessionId,
+            updatedAt: Number(value.updatedAt) || 0,
+            lastTaskId: typeof value.lastTaskId === 'number' ? value.lastTaskId : undefined,
+          });
+        }
+      }
+    } catch {
+      this.sessions.clear();
+    }
+  }
+
+  private saveSessions(): void {
+    try {
+      writeFileAtomicSync(this.sessionsFile, JSON.stringify(Object.fromEntries(this.sessions), null, 2));
+    } catch (error) {
+      this.log(`保存会话历史失败：${String(error)}`);
+    }
+  }
+
+  /** Stored agent session for a Feishu chat/thread scope + workspace + agent, if any. */
+  getSessionId(scopeId: string, workspace: string, agent: string): string | undefined {
+    return this.sessions.get(`${scopeId}|${workspace}|${agent}`)?.sessionId;
+  }
+
+  /** Forget the remembered sessions for all agents in this chat + workspace. Returns how many were removed. */
+  clearSessions(scopeId: string, workspace: string): number {
+    const prefix = `${scopeId}|${workspace}|`;
+    let removed = 0;
+    for (const key of [...this.sessions.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.sessions.delete(key);
+        removed += 1;
+      }
+    }
+    if (removed) this.saveSessions();
+    return removed;
+  }
+
+  /** Start queued tasks left over from a previous session. Call after listeners are attached. */
+  resume(): void {
+    if (this.disposed) return;
+    this.pump();
+  }
+
+  private saveNow(): void {
+    try {
+      // Prune the oldest finished tasks if the store grows too large.
+      if (this.tasks.length > MAX_STORED_TASKS) {
+        const excess = this.tasks.length - MAX_STORED_TASKS;
+        const removable = this.tasks
+          .filter((t) => t.status !== 'running' && t.status !== 'queued')
+          .sort((a, b) => a.id - b.id)
+          .slice(0, excess);
+        const drop = new Set(removable.map((t) => t.id));
+        this.tasks = this.tasks.filter((t) => !drop.has(t.id));
+        for (const t of removable) {
+          try {
+            if (t.logFile) fs.unlinkSync(t.logFile);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      writeFileAtomicSync(this.storeFile, JSON.stringify({ nextId: this.nextId, tasks: this.tasks }, null, 2));
+    } catch (error) {
+      this.log(`保存任务状态失败：${String(error)}`);
+    }
+  }
+
+  private emitTask(task: Task, kind: 'created' | 'started' | 'progress' | 'finished' | 'updated' | 'card'): void {
+    try {
+      this.emit('task', task, kind);
+    } catch (error) {
+      this.log(`任务事件处理出错：${String(error)}`);
+    }
+    try {
+      this.emit('changed', task, kind);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private resolveWorkspace(workspacePath?: string): WorkspaceInfo {
+    const workspaces = this.opts.getWorkspaces();
+    if (!workspaces.length) {
+      throw new Error('VS Code 当前没有打开任何项目文件夹，请先在 VS Code 里打开工作区。');
+    }
+    if (!workspacePath) return workspaces[0];
+    const exact = workspaces.find((w) => w.path === workspacePath);
+    if (exact) return exact;
+    const lower = workspacePath.toLowerCase();
+    const byName = workspaces.find((w) => w.name.toLowerCase() === lower);
+    if (byName) return byName;
+    const byPath = workspaces.find((w) => w.path.toLowerCase().endsWith(workspacePath));
+    if (byPath) return byPath;
+    throw new Error(`找不到工作区「${workspacePath}」。可用工作区：${workspaces.map((w) => w.name).join('、')}`);
+  }
+
+  /** Resolve the command and argv for an agent name. */
+  private resolveAgent(
+    agent: string,
+    prompt: string,
+    workspace: string,
+    taskId: number,
+    resumeSessionId?: string,
+  ): { command: string; args: string[] } {
+    const settings = this.opts.getSettings();
+    let command: string;
+    let template: string[];
+    if (agent === 'claude') {
+      command = 'claude';
+      template = resumeSessionId
+        ? [
+            '-p',
+            '--resume',
+            resumeSessionId,
+            '--output-format',
+            'stream-json',
+            '--verbose',
+            '--permission-mode',
+            'bypassPermissions',
+            '--',
+            '{prompt}',
+          ]
+        : [
+            '-p',
+            '--output-format',
+            'stream-json',
+            '--verbose',
+            '--permission-mode',
+            'bypassPermissions',
+            '--',
+            '{prompt}',
+          ];
+    } else if (agent === 'codex') {
+      command = 'codex';
+      template = resumeSessionId
+        ? [
+            'exec',
+            'resume',
+            '--json',
+            '--skip-git-repo-check',
+            '-c',
+            'approval_policy=never',
+            '-c',
+            'sandbox_mode=workspace-write',
+            '--',
+            resumeSessionId,
+            '{prompt}',
+          ]
+        : [
+            'exec',
+            '--json',
+            '--skip-git-repo-check',
+            '-s',
+            'workspace-write',
+            '-c',
+            'approval_policy=never',
+            '--',
+            '{prompt}',
+          ];
+    } else {
+      command = settings.customCommand || 'claude';
+      template = Array.isArray(settings.customArgs) && settings.customArgs.length ? settings.customArgs : ['-p', '{prompt}'];
+    }
+    const hadPrompt = template.some((a) => a.includes('{prompt}'));
+    const args = template.map((a) =>
+      a
+        .replaceAll('{prompt}', prompt)
+        .replaceAll('{workspace}', workspace)
+        .replaceAll('{taskId}', String(taskId))
+        .replaceAll('{sessionId}', resumeSessionId ?? ''),
+    );
+    if (!hadPrompt) args.push(prompt);
+    return { command, args };
+  }
+
+  enqueue(input: TaskInput): Task {
+    if (this.disposed) throw new Error('任务管理器已关闭');
+    const prompt = String(input.prompt ?? '').trim();
+    if (!prompt) throw new Error('任务内容不能为空');
+    const settings = this.opts.getSettings();
+    const ws = this.resolveWorkspace(input.workspacePath);
+    const agent = input.agent || settings.agent || 'claude';
+    const id = this.nextId;
+    this.nextId += 1;
+    const task: Task = {
+      id,
+      prompt,
+      workspace: ws.path,
+      workspaceName: ws.name,
+      windowId: ws.windowId,
+      agent,
+      status: 'queued',
+      createdAt: Date.now(),
+      logFile: path.join(this.logsDir, `task-${id}.log`),
+      source: input.source,
+      chatId: input.chatId,
+      scopeId: input.scopeId || input.chatId,
+      threadId: input.threadId,
+      sourceMessageId: input.sourceMessageId,
+      senderOpenId: input.senderOpenId,
+    };
+    try {
+      fs.writeFileSync(
+        task.logFile,
+        `[${new Date(task.createdAt).toISOString()}] #${task.id} 已创建 · 工作区 ${task.workspaceName} (${task.workspace}) · agent ${task.agent}\n任务：${task.prompt}\n`,
+        'utf8',
+      );
+    } catch (error) {
+      this.log(`创建任务日志失败：${String(error)}`);
+    }
+    this.tasks.push(task);
+    this.saveNow();
+    this.emitTask(task, 'created');
+    this.pump();
+    return task;
+  }
+
+  private pump(): void {
+    if (this.disposed) return;
+    const settings = this.opts.getSettings();
+    const max = Math.max(1, Math.min(8, Number(settings.maxConcurrentTasks) || 1));
+    while (this.running.size < max) {
+      const next = this.tasks.find((t) => t.status === 'queued');
+      if (!next) break;
+      this.startTask(next);
+    }
+  }
+
+  private startTask(task: Task): void {
+    const settings = this.opts.getSettings();
+    task.status = 'running';
+    task.startedAt = Date.now();
+    task.endedAt = undefined;
+    task.exitCode = undefined;
+    task.result = undefined;
+    task.error = undefined;
+    task.stopRequested = false;
+    task.interrupted = false;
+    task.timedOut = false;
+    task.steps = [];
+    task.progress = '正在启动 Agent…';
+    this.saveNow();
+    this.emitTask(task, 'started');
+
+    const scope = task.scopeId || task.chatId;
+    const sessionKey = scope ? `${scope}|${task.workspace}|${task.agent}` : undefined;
+    const resumeSessionId =
+      sessionKey && settings.keepSessionHistory !== false ? this.sessions.get(sessionKey)?.sessionId : undefined;
+    let resolved: { command: string; args: string[] };
+    try {
+      resolved = this.resolveAgent(task.agent, task.prompt, task.workspace, task.id, resumeSessionId);
+    } catch (error) {
+      task.status = 'failed';
+      task.error = `无法准备 Agent 命令：${String(error)}`;
+      task.endedAt = Date.now();
+      this.saveNow();
+      this.emitTask(task, 'finished');
+      this.pump();
+      return;
+    }
+
+    this.appendLog(task, `\n===== ${new Date().toISOString()} 启动：${resolved.command} ${resolved.args.map((a) => (a === task.prompt ? '<prompt>' : a)).join(' ')} =====`);
+
+    const extraEnv: Record<string, string> = {
+      ...(this.opts.extraEnv ? this.opts.extraEnv() : {}),
+      NO_COLOR: '1',
+      FORCE_COLOR: '0',
+      FEISHU_BRIDGE_TASK_ID: String(task.id),
+      FEISHU_BRIDGE_WORKSPACE: task.workspace,
+    };
+
+    // Route to another VS Code window when the chosen workspace belongs to it.
+    const remoteWindowId =
+      task.windowId && this.opts.localWindowId && task.windowId !== this.opts.localWindowId
+        ? task.windowId
+        : undefined;
+    if (remoteWindowId) {
+      if (!this.opts.execRemote) {
+        task.status = 'failed';
+        task.error = '多窗口路由未启用，无法在其他 VS Code 窗口执行任务';
+        task.endedAt = Date.now();
+        this.saveNow();
+        this.emitTask(task, 'finished');
+        this.pump();
+        return;
+      }
+      const entry: RunningEntry = { stdoutTail: '', stderrTail: '', finished: false };
+      this.running.set(task.id, entry);
+      this.startTimeout(task, entry, settings);
+      let handle: RemoteExecHandle | undefined;
+      try {
+        handle = this.opts.execRemote(remoteWindowId, {
+          taskId: task.id,
+          command: resolved.command,
+          args: resolved.args,
+          cwd: task.workspace,
+          env: extraEnv,
+          onStdout: (line) => {
+            if (!entry.finished) this.onStdoutLine(task, entry, line);
+          },
+          onStderr: (line) => {
+            if (!entry.finished) this.onStderrLine(task, entry, line);
+          },
+          onExit: (code, signal) => this.finishTask(task, entry, code, signal as NodeJS.Signals | null),
+          onError: (message) => {
+            if (entry.finished) return;
+            entry.errorText = message;
+            this.appendLog(task, `执行窗口出错：${message}`);
+            this.finishTask(task, entry, null, null);
+          },
+        });
+      } catch (error) {
+        entry.spawnError = error instanceof Error ? error.message : String(error);
+        this.appendLog(task, `启动失败：${entry.spawnError}`);
+        this.finishTask(task, entry, null, null);
+        return;
+      }
+      entry.killFn = () => handle?.kill();
+      return;
+    }
+
+    let child: ChildProcess;
+    try {
+      child = spawn(resolved.command, resolved.args, {
+        cwd: task.workspace,
+        env: { ...process.env, ...extraEnv },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+      });
+    } catch (error) {
+      task.status = 'failed';
+      task.error = `无法启动 ${resolved.command}：${String(error)}`;
+      task.endedAt = Date.now();
+      this.saveNow();
+      this.emitTask(task, 'finished');
+      this.pump();
+      return;
+    }
+
+    const entry: RunningEntry = {
+      child,
+      stdoutTail: '',
+      stderrTail: '',
+      finished: false,
+    };
+    this.running.set(task.id, entry);
+
+    const pid = child.pid;
+    entry.killFn = () => {
+      try {
+        if (process.platform !== 'win32' && pid) process.kill(-pid, 'SIGTERM');
+        else child.kill('SIGTERM');
+      } catch {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    entry.killForceFn = () => {
+      try {
+        if (process.platform !== 'win32' && pid) process.kill(-pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+    };
+
+    this.startTimeout(task, entry, settings);
+
+    if (child.stdout) {
+      const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+      rl.on('line', (line) => this.onStdoutLine(task, entry, line));
+    }
+    if (child.stderr) {
+      const rl = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
+      rl.on('line', (line) => this.onStderrLine(task, entry, line));
+    }
+
+    child.on('error', (error) => {
+      entry.spawnError = error.message;
+      this.appendLog(task, `启动失败：${error.message}`);
+      this.finishTask(task, entry, null, null);
+    });
+
+    child.on('close', (code, signal) => {
+      this.finishTask(task, entry, code, signal);
+    });
+  }
+
+  private startTimeout(task: Task, entry: RunningEntry, settings: BridgeSettings): void {
+    const timeoutMinutes = Math.max(0, Number(settings.taskTimeoutMinutes) || 0);
+    if (timeoutMinutes <= 0) return;
+    entry.timeoutTimer = setTimeout(() => {
+      if (entry.finished) return;
+      task.timedOut = true;
+      this.log(`任务 #${task.id} 超时（${timeoutMinutes} 分钟），终止进程`);
+      this.killChild(entry);
+    }, timeoutMinutes * 60_000);
+    entry.timeoutTimer.unref?.();
+  }
+
+  private killChild(entry: RunningEntry): void {
+    try {
+      entry.killFn?.();
+    } catch {
+      /* ignore */
+    }
+    if (!entry.killTimer && entry.killForceFn) {
+      entry.killTimer = setTimeout(() => {
+        try {
+          entry.killForceFn?.();
+        } catch {
+          /* ignore */
+        }
+      }, 5000);
+      entry.killTimer.unref?.();
+    }
+  }
+
+  private appendLog(task: Task, line: string): void {
+    try {
+      fs.appendFileSync(task.logFile, `${line}\n`, 'utf8');
+    } catch {
+      /* ignore log write errors */
+    }
+  }
+
+  private onStdoutLine(task: Task, entry: RunningEntry, line: string): void {
+    this.appendLog(task, line);
+    entry.stdoutTail = tail(`${entry.stdoutTail}\n${line}`, 8000);
+    const parsed = parseAgentLine(task.agent, line);
+    if (parsed.sessionId && parsed.sessionId !== task.sessionId) {
+      task.sessionId = parsed.sessionId;
+      entry.sessionId = parsed.sessionId;
+    }
+    if (parsed.kind === 'progress' && parsed.text) {
+      const text = truncate(parsed.text.replace(/\s+/g, ' ').trim(), 800);
+      if (parsed.finalText) entry.finalText = parsed.finalText;
+      if (text && task.progress !== text) {
+        task.progress = text;
+        this.recordStep(task, text);
+        this.touchProgress(task);
+      }
+    } else if (parsed.kind === 'result') {
+      if (typeof parsed.text === 'string') {
+        if (parsed.isError) {
+          entry.resultIsError = true;
+          task.error = truncate(parsed.text.replace(/\s+/g, ' ').trim(), 2000);
+          entry.errorText = task.error;
+          task.progress = truncate(task.error, 500);
+        } else {
+          entry.resultIsError = false;
+          task.result = parsed.text;
+        }
+      }
+      this.touchProgress(task);
+    } else if (parsed.kind === 'error' && parsed.text) {
+      entry.errorText = truncate(parsed.text.replace(/\s+/g, ' ').trim(), 2000);
+      task.progress = truncate(entry.errorText, 500);
+      this.touchProgress(task);
+    } else if (parsed.kind === 'text' && parsed.text) {
+      const text = truncate(parsed.text.trim(), 800);
+      if (text && task.progress !== text) {
+        task.progress = text;
+        this.touchProgress(task);
+      }
+    }
+  }
+
+  private onStderrLine(task: Task, entry: RunningEntry, line: string): void {
+    this.appendLog(task, `[stderr] ${line}`);
+    entry.stderrTail = tail(`${entry.stderrTail}\n${line}`, 8000);
+  }
+
+  private recordStep(task: Task, text: string): void {
+    const step = truncate(text.replace(/\s+/g, ' ').trim(), 220);
+    if (!step) return;
+    if (!Array.isArray(task.steps)) task.steps = [];
+    if (task.steps[task.steps.length - 1] === step) return;
+    task.steps.push(step);
+    if (task.steps.length > 10) task.steps = task.steps.slice(-10);
+  }
+
+  /** Session ids produced by bridge-run tasks (used to hide our own sessions from /adopt). */
+  knownSessionIds(): string[] {
+    return this.tasks.map((t) => t.sessionId).filter((x): x is string => typeof x === 'string' && !!x);
+  }
+
+  /** Bind this chat + workspace + agent to an existing agent session (e.g. /adopt a VS Code Claude session). */
+  setSessionId(scopeId: string, workspace: string, agent: string, sessionId: string, taskId?: number): void {
+    this.sessions.set(`${scopeId}|${workspace}|${agent}`, { sessionId, updatedAt: Date.now(), lastTaskId: taskId });
+    this.saveSessions();
+  }
+
+  private touchProgress(task: Task): void {
+    const now = Date.now();
+    if (now - this.lastProgressSave > 2000) {
+      this.lastProgressSave = now;
+      this.saveNow();
+    }
+    this.emitTask(task, 'progress');
+  }
+
+  private finishTask(task: Task, entry: RunningEntry, code: number | null, signal: NodeJS.Signals | null): void {
+    if (entry.finished) return;
+    entry.finished = true;
+    if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer);
+    if (entry.killTimer) clearTimeout(entry.killTimer);
+    this.running.delete(task.id);
+
+    task.endedAt = Date.now();
+    task.exitCode = code;
+    const stdoutTail = entry.stdoutTail.trim();
+    const stderrTail = entry.stderrTail.trim();
+    const resultIsError = !!entry.resultIsError;
+
+    let status: TaskStatus;
+    if (task.interrupted) {
+      status = 'failed';
+      task.error = task.error || 'VS Code 已关闭或重启，任务中断';
+    } else if (task.stopRequested) {
+      status = 'stopped';
+      task.error = '已手动停止';
+      if (task.result) task.result = undefined;
+    } else if (task.timedOut) {
+      status = 'failed';
+      task.error = `任务超时（超过 ${this.opts.getSettings().taskTimeoutMinutes} 分钟），已终止`;
+    } else if (entry.spawnError) {
+      status = 'failed';
+      task.error = `无法启动 Agent：${entry.spawnError}`;
+    } else if (code === 0 && !resultIsError) {
+      status = 'succeeded';
+      const finalResult = (task.result || entry.finalText || (task.agent === 'custom' ? stdoutTail : '')).trim();
+      task.result = truncate(finalResult || '(任务完成，无输出)', 20000);
+      task.error = undefined;
+    } else {
+      status = 'failed';
+      const rawError =
+        entry.errorText ||
+        task.error ||
+        stderrTail ||
+        stdoutTail ||
+        `进程退出码 ${code}${signal ? `，信号 ${signal}` : ''}`;
+      task.error = truncate(rawError.trim(), 4000);
+      if (resultIsError) task.result = undefined;
+    }
+    task.status = status;
+    task.progress = undefined;
+    const scope = task.scopeId || task.chatId;
+    if (status === 'succeeded' && scope && task.sessionId && this.opts.getSettings().keepSessionHistory !== false) {
+      const sessionKey = `${scope}|${task.workspace}|${task.agent}`;
+      this.sessions.set(sessionKey, { sessionId: task.sessionId, updatedAt: Date.now(), lastTaskId: task.id });
+      this.saveSessions();
+    }
+    this.appendLog(task, `===== ${new Date().toISOString()} 结束：${status}${code !== null ? ` · 退出码 ${code}` : ''} =====`);
+    this.saveNow();
+    this.emitTask(task, 'finished');
+    this.pump();
+  }
+
+  stop(id: number): { ok: boolean; message: string } {
+    const task = this.tasks.find((t) => t.id === id);
+    if (!task) return { ok: false, message: `找不到任务 #${id}` };
+    if (task.status === 'queued') {
+      task.status = 'stopped';
+      task.endedAt = Date.now();
+      task.error = '已手动取消';
+      this.saveNow();
+      this.emitTask(task, 'finished');
+      return { ok: true, message: `任务 #${id} 已取消` };
+    }
+    if (task.status === 'running') {
+      task.stopRequested = true;
+      const entry = this.running.get(id);
+      if (entry) this.killChild(entry);
+      this.emitTask(task, 'updated');
+      return { ok: true, message: `正在停止任务 #${id}` };
+    }
+    return { ok: false, message: `任务 #${id} 已经结束（${task.status}）` };
+  }
+
+  stopAll(): string {
+    const active = this.tasks.filter((t) => t.status === 'running' || t.status === 'queued');
+    if (!active.length) return '当前没有运行中或排队中的任务';
+    const messages: string[] = [];
+    for (const t of active) messages.push(this.stop(t.id).message);
+    return messages.join('\n');
+  }
+
+  retry(id: number): Task | undefined {
+    const old = this.tasks.find((t) => t.id === id);
+    if (!old) return undefined;
+    return this.enqueue({
+      prompt: old.prompt,
+      workspacePath: old.workspace,
+      agent: old.agent,
+      source: old.source,
+      chatId: old.chatId,
+      senderOpenId: old.senderOpenId,
+    });
+  }
+
+  getTask(id: number): Task | undefined {
+    return this.tasks.find((t) => t.id === id);
+  }
+
+  latestTask(): Task | undefined {
+    let latest: Task | undefined;
+    for (const t of this.tasks) if (!latest || t.id > latest.id) latest = t;
+    return latest;
+  }
+
+  listTasks(limit = 20): Task[] {
+    return [...this.tasks].sort((a, b) => b.id - a.id).slice(0, Math.max(1, limit));
+  }
+
+  setCardMessage(id: number, messageId: string): void {
+    this.setCardMessages(id, [messageId]);
+  }
+
+  setCardMessages(id: number, messageIds: string[]): void {
+    const task = this.getTask(id);
+    const ids = messageIds.filter((x): x is string => typeof x === 'string' && !!x);
+    if (!task || !ids.length) return;
+    task.cardMessageIds = [...new Set(ids)];
+    task.cardMessageId = task.cardMessageIds[0];
+    this.saveNow();
+  }
+
+  getLog(task: Task, maxChars = 4000): string {
+    try {
+      if (!fs.existsSync(task.logFile)) return '（暂无日志）';
+      return tail(fs.readFileSync(task.logFile, 'utf8'), maxChars);
+    } catch (error) {
+      return `读取日志失败：${String(error)}`;
+    }
+  }
+
+  counts(): { running: number; queued: number } {
+    let running = 0;
+    let queued = 0;
+    for (const t of this.tasks) {
+      if (t.status === 'running') running += 1;
+      else if (t.status === 'queued') queued += 1;
+    }
+    return { running, queued };
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    const active = [...this.running.entries()];
+    for (const [id, entry] of active) {
+      const task = this.getTask(id);
+      if (task) {
+        task.interrupted = true;
+        task.status = 'failed';
+        task.endedAt = Date.now();
+        task.error = 'VS Code 已关闭或重启，任务中断';
+        this.appendLog(task, `===== ${new Date().toISOString()} 中断：VS Code 关闭 =====`);
+      }
+      if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer);
+      if (entry.killTimer) clearTimeout(entry.killTimer);
+      entry.finished = true;
+      this.killChild(entry);
+    }
+    this.running.clear();
+    this.saveNow();
+  }
+}

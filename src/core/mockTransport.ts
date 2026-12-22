@@ -1,0 +1,131 @@
+import { appendOutbox, mockOutboxPath } from './feishuTransport.ts';
+import type {
+  CardAction,
+  CardActionResponse,
+  ConnectionState,
+  IncomingMessage,
+  SendTarget,
+  Transport,
+} from './types.ts';
+
+export interface MockRecord {
+  at: number;
+  kind: 'send' | 'reply' | 'patch';
+  messageId: string;
+  replyTo?: string;
+  target?: SendTarget;
+  card: object;
+  replyInThread?: boolean;
+}
+
+/** A local-only transport used for tests and for trying the bridge without Feishu credentials. */
+export class MockTransport implements Transport {
+  readonly kind = 'mock' as const;
+  dataDir: string;
+  log: (line: string) => void;
+  records: MockRecord[] = [];
+  private seq = 0;
+  private messageHandler?: (msg: IncomingMessage) => void | Promise<void>;
+  private actionHandler?: (action: CardAction) => Promise<CardActionResponse>;
+  private state: ConnectionState = 'mock';
+
+  constructor(opts: { dataDir: string; log: (line: string) => void }) {
+    this.dataDir = opts.dataDir;
+    this.log = opts.log;
+  }
+
+  get outboxFile(): string {
+    return mockOutboxPath(this.dataDir);
+  }
+
+  async start(): Promise<void> {
+    this.state = 'mock';
+    this.log(`模拟飞书模式已启动，发出的卡片会记录到 ${this.outboxFile}`);
+  }
+
+  async stop(): Promise<void> {
+    this.state = 'stopped';
+  }
+
+  onMessage(handler: (msg: IncomingMessage) => void | Promise<void>): void {
+    this.messageHandler = handler;
+  }
+
+  onCardAction(handler: (action: CardAction) => Promise<CardActionResponse>): void {
+    this.actionHandler = handler;
+  }
+
+  getState(): { state: ConnectionState; error?: string; detail?: string } {
+    return { state: this.state, detail: '本地模拟模式（不连飞书）' };
+  }
+
+  private record(rec: MockRecord): void {
+    this.records.push(rec);
+    if (this.records.length > 300) this.records.splice(0, this.records.length - 300);
+    appendOutbox(this.dataDir, rec);
+  }
+
+  async sendCard(target: SendTarget, card: object): Promise<string | undefined> {
+    const messageId = `mock-msg-${++this.seq}`;
+    this.record({ at: Date.now(), kind: 'send', messageId, target, card });
+    this.log(`[mock] send ${messageId} -> ${target.receiveIdType}:${target.receiveId} | ${cardTitle(card)}`);
+    return messageId;
+  }
+
+  async replyCard(
+    messageId: string,
+    card: object,
+    opts?: { replyInThread?: boolean },
+  ): Promise<string | undefined> {
+    const newId = `mock-msg-${++this.seq}`;
+    const rec: MockRecord = { at: Date.now(), kind: 'reply', messageId: newId, replyTo: messageId, card };
+    if (opts?.replyInThread) rec.replyInThread = true;
+    this.record(rec);
+    this.log(`[mock] reply ${newId} -> ${messageId}${opts?.replyInThread ? ' (in thread)' : ''} | ${cardTitle(card)}`);
+    return newId;
+  }
+
+  async patchCard(messageId: string, card: object): Promise<void> {
+    this.record({ at: Date.now(), kind: 'patch', messageId, card });
+    this.log(`[mock] patch ${messageId} | ${cardTitle(card)}`);
+  }
+
+  /** Fake audio bytes returned for Feishu voice messages in tests. */
+  mockAudio: Buffer = Buffer.from('mock-voice-audio');
+
+  async downloadMessageAudio(_messageId: string, _fileKey: string): Promise<Buffer> {
+    return this.mockAudio;
+  }
+
+  /** Simulate a user message arriving from Feishu. */
+  async injectMessage(msg: IncomingMessage): Promise<void> {
+    await this.messageHandler?.(msg);
+  }
+
+  /** Simulate a card button click. */
+  async injectAction(action: CardAction): Promise<CardActionResponse> {
+    if (!this.actionHandler) return {};
+    return this.actionHandler(action);
+  }
+
+  lastRecord(): MockRecord | undefined {
+    return this.records[this.records.length - 1];
+  }
+
+  cardsFor(messageId: string): object[] {
+    return this.records.filter((r) => r.messageId === messageId).map((r) => r.card);
+  }
+
+  clearRecords(): void {
+    this.records = [];
+  }
+}
+
+function cardTitle(card: object): string {
+  try {
+    const c = card as any;
+    return String(c?.header?.title?.content ?? '(无标题)');
+  } catch {
+    return '(无标题)';
+  }
+}

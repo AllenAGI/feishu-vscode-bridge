@@ -50,6 +50,7 @@ export class TaskManager extends EventEmitter {
   disposed = false;
   private opts: TaskManagerOptions;
   private lastProgressSave = 0;
+  private sideChildren = new Set<ChildProcess>();
 
   constructor(opts: TaskManagerOptions) {
     super();
@@ -222,6 +223,16 @@ export class TaskManager extends EventEmitter {
     if (byName) return byName;
     const byPath = workspaces.find((w) => w.path.toLowerCase().endsWith(workspacePath));
     if (byPath) return byPath;
+    // Terminal sessions may run in a directory that isn't currently open in VS Code;
+    // allow continuing them as a local task when it's an existing directory.
+    try {
+      const absolute = path.resolve(workspacePath);
+      if (fs.statSync(absolute).isDirectory()) {
+        return { name: path.basename(absolute) || absolute, path: absolute };
+      }
+    } catch {
+      /* not an existing path */
+    }
     throw new Error(`找不到工作区「${workspacePath}」。可用工作区：${workspaces.map((w) => w.name).join('、')}`);
   }
 
@@ -328,7 +339,9 @@ export class TaskManager extends EventEmitter {
       scopeId: input.scopeId || input.chatId,
       threadId: input.threadId,
       sourceMessageId: input.sourceMessageId,
+      replyChatId: input.replyChatId,
       senderOpenId: input.senderOpenId,
+      resumeSessionId: input.resumeSessionId,
     };
     try {
       fs.writeFileSync(
@@ -376,7 +389,8 @@ export class TaskManager extends EventEmitter {
     const scope = task.scopeId || task.chatId;
     const sessionKey = scope ? `${scope}|${task.workspace}|${task.agent}` : undefined;
     const resumeSessionId =
-      sessionKey && settings.keepSessionHistory !== false ? this.sessions.get(sessionKey)?.sessionId : undefined;
+      task.resumeSessionId ??
+      (sessionKey && settings.keepSessionHistory !== false ? this.sessions.get(sessionKey)?.sessionId : undefined);
     let resolved: { command: string; args: string[] };
     try {
       resolved = this.resolveAgent(task.agent, task.prompt, task.workspace, task.id, resumeSessionId);
@@ -769,6 +783,186 @@ export class TaskManager extends EventEmitter {
     }
   }
 
+  /**
+   * Answer a side question without touching the running task or the queue.
+   * Spawns a separate read-only agent process in the main task's workspace and
+   * feeds it the task's prompt / recent progress for context.
+   */
+  runSideQuestion(
+    parent: Task,
+    question: string,
+    opts: { onProgress?: (text: string) => void } = {},
+  ): Promise<{ ok: boolean; text: string; error?: string }> {
+    return new Promise((resolve) => {
+      if (this.disposed) {
+        resolve({ ok: false, text: '', error: '任务管理器已关闭' });
+        return;
+      }
+      const settings = this.opts.getSettings();
+      const promptLines = [
+        '【Side question：主任务仍在后台运行】',
+        '用户在主任务运行期间问了一个附带问题。请只回答这个问题，不要修改任何文件，也不要尝试停止、重启或改变主任务。',
+        '',
+        `主任务：#${parent.id} · 工作区 ${parent.workspaceName} (${parent.workspace}) · Agent ${parent.agent}`,
+        `原始请求：${truncate(parent.prompt.replace(/\s+/g, ' ').trim(), 1200)}`,
+        `当前进度：${parent.progress || '（暂无）'}`,
+      ];
+      if (parent.steps?.length) {
+        promptLines.push('最近步骤：');
+        for (const step of parent.steps.slice(-6)) promptLines.push(`- ${truncate(step, 220)}`);
+      }
+      if (parent.logFile) promptLines.push(`任务日志：${parent.logFile}`);
+      promptLines.push(
+        '',
+        '用户的 Side question：',
+        question.trim(),
+        '',
+        '请直接、简洁地回答用户的 Side question；必要时可以只读查看工作区文件和任务日志。',
+      );
+      const prompt = promptLines.join('\n');
+      let command: string;
+      let args: string[];
+      if (parent.agent === 'claude') {
+        command = 'claude';
+        args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--', prompt];
+      } else if (parent.agent === 'codex') {
+        command = 'codex';
+        args = ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only', '-c', 'approval_policy=never', '--', prompt];
+      } else {
+        const template =
+          Array.isArray(settings.customArgs) && settings.customArgs.length ? settings.customArgs : ['-p', '{prompt}'];
+        command = settings.customCommand || 'claude';
+        const hadPrompt = template.some((a) => a.includes('{prompt}'));
+        args = template.map((a) =>
+          a
+            .replaceAll('{prompt}', prompt)
+            .replaceAll('{workspace}', parent.workspace)
+            .replaceAll('{taskId}', String(parent.id))
+            .replaceAll('{sessionId}', ''),
+        );
+        if (!hadPrompt) args.push(prompt);
+      }
+      this.appendLog(parent, '\n----- Side question（主任务继续运行）-----');
+      this.appendLog(parent, `问题：${truncate(question.trim(), 1000)}`);
+      const extraEnv: Record<string, string> = {
+        ...(this.opts.extraEnv ? this.opts.extraEnv() : {}),
+        NO_COLOR: '1',
+        FORCE_COLOR: '0',
+        FEISHU_BRIDGE_TASK_ID: String(parent.id),
+        FEISHU_BRIDGE_WORKSPACE: parent.workspace,
+        FEISHU_BRIDGE_SIDE_QUESTION: '1',
+      };
+      let child: ChildProcess;
+      try {
+        child = spawn(command, args, {
+          cwd: parent.workspace,
+          env: { ...process.env, ...extraEnv },
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: process.platform !== 'win32',
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.appendLog(parent, `Side question 启动失败：${message}`);
+        resolve({ ok: false, text: '', error: `无法启动 Side question：${message}` });
+        return;
+      }
+      this.sideChildren.add(child);
+      let stdoutTail = '';
+      let stderrTail = '';
+      let finalText = '';
+      let finalIsError = false;
+      let errorText = '';
+      let lastText = '';
+      let finished = false;
+      let timer: NodeJS.Timeout | undefined;
+      const finish = (code: number | null, signal?: NodeJS.Signals | null, spawnError?: string) => {
+        if (finished) return;
+        finished = true;
+        if (timer) clearTimeout(timer);
+        this.sideChildren.delete(child);
+        const tailOut = stdoutTail.trim();
+        const tailErr = stderrTail.trim();
+        if (spawnError) {
+          const message = `无法启动 Side question：${spawnError}`;
+          this.appendLog(parent, message);
+          resolve({ ok: false, text: '', error: message });
+          return;
+        }
+        if (finalIsError || errorText) {
+          const error = truncate(
+            (errorText || finalText || tailErr || tailOut || `Side question 执行失败（退出码 ${code}）`).trim(),
+            4000,
+          );
+          this.appendLog(parent, `Side question 失败：${error}`);
+          resolve({ ok: false, text: finalText, error });
+          return;
+        }
+        if (code === 0) {
+          const text = truncate(
+            (finalText || (parent.agent === 'custom' ? tailOut || lastText : lastText)).trim() || '(Side question 没有输出)',
+            12000,
+          );
+          this.appendLog(parent, `Side question 回答：\n${truncate(text, 3000)}`);
+          resolve({ ok: true, text });
+          return;
+        }
+        const error = truncate(
+          (tailErr || tailOut || `Side question 进程退出码 ${code}${signal ? `，信号 ${signal}` : ''}`).trim(),
+          4000,
+        );
+        this.appendLog(parent, `Side question 失败：${error}`);
+        resolve({ ok: false, text: finalText, error });
+      };
+      if (child.stdout) {
+        const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+        rl.on('line', (line) => {
+          stdoutTail = tail(`${stdoutTail}\n${line}`, 8000);
+          const parsed = parseAgentLine(parent.agent, line);
+          if (parsed.kind === 'result') {
+            if (typeof parsed.text === 'string') {
+              finalText = parsed.text;
+              if (parsed.isError) {
+                finalIsError = true;
+                errorText = parsed.text;
+              }
+            }
+          } else if (parsed.kind === 'error' && parsed.text) {
+            errorText = parsed.text;
+          } else if ((parsed.kind === 'progress' || parsed.kind === 'text') && parsed.text) {
+            if (parsed.finalText) lastText = parsed.finalText;
+            else if (parsed.kind === 'text' || !lastText) lastText = parsed.text;
+            opts.onProgress?.(parsed.text);
+          }
+        });
+      }
+      if (child.stderr) {
+        const rl = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
+        rl.on('line', (line) => {
+          stderrTail = tail(`${stderrTail}\n${line}`, 8000);
+        });
+      }
+      child.on('error', (error) => finish(null, null, error.message));
+      child.on('close', (code, signal) => finish(code, signal));
+      const timeoutMs = Math.max(60_000, Math.min(300_000, (Number(settings.taskTimeoutMinutes) || 1) * 60_000));
+      timer = setTimeout(() => {
+        if (finished) return;
+        errorText = `Side question 超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`;
+        try {
+          if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGTERM');
+          else child.kill('SIGTERM');
+        } catch {
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            /* ignore */
+          }
+        }
+        finish(null, null);
+      }, timeoutMs);
+      timer.unref?.();
+    });
+  }
+
   counts(): { running: number; queued: number } {
     let running = 0;
     let queued = 0;
@@ -782,6 +976,19 @@ export class TaskManager extends EventEmitter {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    for (const child of [...this.sideChildren]) {
+      try {
+        if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGTERM');
+        else child.kill('SIGTERM');
+      } catch {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    this.sideChildren.clear();
     const active = [...this.running.entries()];
     for (const [id, entry] of active) {
       const task = this.getTask(id);

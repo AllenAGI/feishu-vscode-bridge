@@ -154,50 +154,99 @@ function mathSpan(raw: string): string {
 }
 
 function splitTableRow(line: string): string[] {
-  return line
-    .trim()
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split(/(?<!\\)\|/)
-    .map((c) => c.trim().replace(/\\\|/g, '|'));
+  let t = line.trim().replace(/^>\s?/, '').trim();
+  t = t.replace(/^\|/, '').replace(/\|$/, '');
+  return t.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
 }
 
-/** Turn GFM pipe tables into bullet lists that Feishu card markdown can actually display. */
+function isTableSeparatorLine(line: string): boolean {
+  const t = line.trim().replace(/^>\s?/, '').trim();
+  if (!t.includes('-') || !t.includes('|')) return false;
+  const cells = splitTableRow(t);
+  return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c));
+}
+
+function stripBlockquotePrefix(line: string): string {
+  return line.replace(/^\s*>\s?/, '').trim();
+}
+
+function isStrictGridRow(line: string): boolean {
+  const t = stripBlockquotePrefix(line);
+  if (!t.startsWith('|') || !t.endsWith('|')) return false;
+  return splitTableRow(t).length >= 2;
+}
+
+function tableRowBullet(headers: string[], row: string[]): string | null {
+  const parts: string[] = [];
+  const count = Math.max(headers.length, row.length);
+  for (let c = 0; c < count; c += 1) {
+    const value = (row[c] ?? '').trim();
+    if (!value) continue;
+    const header = (headers[c] ?? '').trim();
+    parts.push(header ? `**${header}**：${value}` : value);
+  }
+  return parts.length ? `- ${parts.join(' · ')}` : null;
+}
+
+/** Turn GFM / borderline pipe tables into bullet lists that Feishu card markdown can actually display. */
 function convertTables(lines: string[]): string[] {
   const out: string[] = [];
   let i = 0;
   while (i < lines.length) {
-    const line = lines[i];
-    const next = lines[i + 1] ?? '';
-    const headerRow = line.includes('|') && /^\s*\|?\s*:?-{2,}/.test(next) && next.includes('-');
-    if (headerRow) {
-      const headers = splitTableRow(line);
+    const stripped = stripBlockquotePrefix(lines[i]);
+    const nextLine = lines[i + 1] ?? '';
+    // A) standard GFM table: header row + separator row (supports 1+ dashes, alignment, optional outer pipes, blockquote).
+    if (stripped.includes('|') && splitTableRow(stripped).length >= 2 && isTableSeparatorLine(nextLine)) {
+      const headers = splitTableRow(stripped);
       let j = i + 2;
       const rows: string[][] = [];
-      while (j < lines.length && lines[j].trim() && lines[j].includes('|')) {
-        rows.push(splitTableRow(lines[j]));
+      while (j < lines.length) {
+        const rowLine = stripBlockquotePrefix(lines[j]);
+        if (!rowLine || !rowLine.includes('|')) break;
+        rows.push(splitTableRow(rowLine));
         j += 1;
       }
       if (!rows.length) {
-        out.push(line);
-        i = j;
+        out.push(lines[i]);
+        i += 1;
         continue;
       }
       for (const row of rows) {
-        const parts: string[] = [];
-        for (let c = 0; c < row.length; c += 1) {
-          const value = row[c] ?? '';
-          if (!value) continue;
-          const header = headers[c] ?? '';
-          parts.push(header ? `**${header}**：${value}` : value);
-        }
-        if (parts.length) out.push(`- ${parts.join(' · ')}`);
+        const bullet = tableRowBullet(headers, row);
+        if (bullet) out.push(bullet);
       }
       out.push('');
       i = j;
       continue;
     }
-    out.push(line);
+    // B) pipe grid without a separator line (e.g. a model forgot the separator, or a truncated table).
+    if (isStrictGridRow(lines[i])) {
+      let j = i;
+      const rows: string[][] = [];
+      while (j < lines.length && isStrictGridRow(lines[j])) {
+        rows.push(splitTableRow(lines[j]));
+        j += 1;
+      }
+      if (rows.length >= 2) {
+        const headers = rows[0];
+        for (const row of rows.slice(1)) {
+          const bullet = tableRowBullet(headers, row);
+          if (bullet) out.push(bullet);
+        }
+        out.push('');
+        i = j;
+        continue;
+      }
+    }
+    // C) stray pipe row (truncated/partial table): still render readable cells instead of raw pipes.
+    if (isStrictGridRow(lines[i])) {
+      const cells = splitTableRow(lines[i]).filter(Boolean);
+      if (cells.length >= 2) out.push(`- ${cells.join(' · ')}`);
+      else out.push(lines[i]);
+      i += 1;
+      continue;
+    }
+    out.push(lines[i]);
     i += 1;
   }
   return out;
@@ -353,20 +402,26 @@ export function helpCard(prefix = '/'): object {
     `- \`${prefix}id\` 查看你的 open_id / chat_id`,
     `- \`${prefix}status\` 查看连接、工作区与任务概况`,
     `- \`${prefix}panel\` 快捷切换面板：点按钮切换 Agent / 工作区 / 新会话 / 接入会话（也可直接发 \`codex\`、\`claude\`、工作区名 来回切）`,
-    `- \`${prefix}ws\` 打开快捷切换面板；\`${prefix}ws <序号|名称>\` 切换当前会话的工作区`,
+    `- \`${prefix}ws\` 打开快捷切换面板；\`${prefix}ws <序号|名称>\` 切换当前会话的工作区（含虚拟工作区 \`terminal-cli\`：终端/非 VS Code 任务，运行在最近终端目录）`,
     `- \`${prefix}agent\` 打开快捷切换面板；\`${prefix}agent claude|codex|custom\` 切换`,
     `- \`${prefix}session\` 查看当前工作区记住的 Agent 会话；\`${prefix}new\` 清除历史、开启新会话`,
     `- \`${prefix}list\` 最近 10 个任务`,
     `- \`${prefix}log [任务号]\` 查看任务日志`,
     `- \`${prefix}new\` 清除当前会话的历史上下文（新开对话）`,
     `- \`${prefix}adopt\` 接入本机已有的 Claude / Codex 会话（如 VS Code 里刚开始的对话）；\`${prefix}adopt <会话ID>\` 直接指定`,
-    `- \`${prefix}notify\` 查看/开关：VS Code 和命令行发起的任务进度是否也通知到本群（\`/notify on\` / \`/notify off\`）`,
+    `- \`${prefix}notify\` 查看/开关：群聊通知**默认开启**，只接收**当前 \`${prefix}ws\` 工作区**的所有 Agent / 任务状态更新（其他工作区先在群里 \`/ws\` 切换）；\`/notify off\` 可关闭本群，\`/notify on\` 恢复`,
     `- \`${prefix}stop [任务号]\` 停止任务（不写任务号则停止全部）`,
     `- \`${prefix}retry <任务号>\` 重新执行任务`,
     '',
     '任务运行中会实时更新卡片；完成后自动推送结果，可直接在卡片上点「停止 / 重试 / 查看日志」。',
     '',
+    '💬 **Side question**：某个聊天有任务正在运行时，直接再发普通文字不会打断或排队，而是作为 **Side question** 在主任务继续运行的同时只读回答（独立卡片）；要停止/控制主任务仍用 `/stop`、`/log` 等命令。',
+    '',
+    '💬 **引用任务消息控制 / 续聊**：**引用（回复）本工作区的任务卡片或任务消息**再发文字 → 按该任务的 Agent、会话继续，并把卡片发回它对应的聊天（不用切 Agent / 聊天；同一工作区内跨群、跨 Agent 都可用）。引用后发 `/stop`、`/retry`、`/log`、`/status`、`/new`（或「停止」「重试」「日志」「状态」「新会话」）可直接控制那个任务；引用其他工作区的任务会提示先 `/ws` 切换。引用 **VS Code Claude 完成通知卡** 时，消息会直接投递到对应 VS Code 的 Claude 聊天界面（失败自动回退后台任务）。',
+    '',
     '🎙️ 也支持发**语音消息**（本地转写成文字）：可直接说「切换到 codex」「切到 sample studio 工作区」「新会话」「接入会话」「停止任务」或直接说任务内容。',
+    '',
+    '🖥️ **终端任务**：`/ws terminal-cli` 可把任务交给终端 CLI 工作区（跟随最近终端目录）；终端 Claude Code / Codex 完成通知也可以在任意群**引用后发文字**续接原会话。',
   ].join('\n');
   return baseCard('indigo', '🤖 Agent 飞书桥 · 使用帮助', [{ tag: 'markdown', content }]);
 }
@@ -512,7 +567,7 @@ export function adoptCard(params: {
 }
 
 export interface PanelCardParams {
-  workspaces: Array<{ name: string; path: string }>;
+  workspaces: Array<{ name: string; path: string; virtual?: boolean }>;
   currentWorkspacePath?: string;
   agents: string[];
   currentAgent: string;
@@ -557,7 +612,7 @@ export function panelCard(params: PanelCardParams): object {
             text: `${w.path === params.currentWorkspacePath ? '✅ ' : ''}${w.name.slice(0, 20)}`,
             type: w.path === params.currentWorkspacePath ? ('primary' as const) : ('default' as const),
             act: 'panel',
-            value: { kind: 'workspace', value: w.path, scopeId: params.scopeId },
+            value: { kind: 'workspace', value: w.virtual ? '@terminal-cli' : w.path, scopeId: params.scopeId },
           })),
         ),
       );
@@ -601,7 +656,7 @@ export function notifyCard(input: {
   const title = `${emoji} ${input.title || '来自 VS Code 的通知'}`;
   const elements: object[] = [];
   if (input.body) {
-    elements.push({ tag: 'markdown', content: truncate(sanitizeFeishuMarkdown(input.body), 3500) });
+    elements.push({ tag: 'markdown', content: truncate(sanitizeFeishuMarkdown(input.body), 5000) });
   }
   elements.push({
     tag: 'note',

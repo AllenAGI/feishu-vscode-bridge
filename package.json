@@ -2,7 +2,7 @@
   "name": "agent-feishu-bridge",
   "displayName": "Agent 飞书桥 (Feishu Bridge)",
   "description": "飞书 ↔ VS Code 双向通信：在飞书里派发 Agent 任务到 VS Code 工作区并实时回传状态；在 VS Code / 命令行把状态提醒推送到飞书。",
-  "version": "0.13.0",
+  "version": "0.20.0",
   "publisher": "allen-local",
   "license": "MIT",
   "engines": {
@@ -330,12 +330,28 @@
             "type": "string"
           },
           "default": [],
-          "description": "额外接收 VS Code / 命令行任务进度卡片和通知的群 chat_id（oc_ 开头）或 open_id 列表；也可以在群里发 /notify on 自动把当前群加入。"
+          "description": "额外的通知群 chat_id（oc_ 开头）或 open_id 列表。群聊通知默认开启：允许的用户在群里和机器人互动会自动加入并绑定该群当前 /ws 工作区（只收该工作区所有 Agent / 任务）；/notify off 可持久关闭某群，/notify on 恢复。"
+        },
+        "feishuBridge.notifyFinishMinSeconds": {
+          "type": "number",
+          "default": 10,
+          "minimum": 0,
+          "description": "任务运行达到该秒数后，完成/失败时在匹配该工作区的通知群补发一条顶层新提醒（飞书原地更新卡片不会触发消息提醒）。设为 0 表示每个结束的任务都发；设大一些可减少短任务的双消息。"
+        },
+        "feishuBridge.deliverQuotedToVsCodeChat": {
+          "type": "boolean",
+          "default": true,
+          "description": "开启后，在飞书里引用来自 VS Code Claude Code 的完成通知卡片发消息时，会通过 Claude Code 扩展把该消息投递到对应 VS Code 窗口的 Claude 聊天界面（而不是后台 headless CLI）；只有终端/后台任务或投递失败时仍走原后台续接。"
         },
         "feishuBridge.transcribeVoice": {
           "type": "boolean",
           "default": true,
           "description": "收到飞书语音消息时，本地用 faster-whisper 转写成文字再执行（支持说「切换到 codex」「切换到 sample studio 工作区」「新会话」「接入会话」等语音指令）。关闭后语音消息会提示只支持文本。"
+        },
+        "feishuBridge.terminalWorkspace": {
+          "type": "string",
+          "default": "",
+          "description": "虚拟工作区 terminal-cli 的本地目录（支持 ~）。用于处理终端 / 非 VS Code 的 CLI 任务：/ws terminal-cli 或面板选 terminal-cli 后，任务会在主窗口以本机 CLI 方式在该目录运行，而不是路由到某个 VS Code 工作区。留空时使用最近一次终端 Claude Code / Codex 会话所在目录，再没有就用主目录。"
         }
       }
     }

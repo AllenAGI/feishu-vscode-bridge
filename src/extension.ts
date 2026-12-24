@@ -8,8 +8,14 @@ import { stateLabel, statusMeta } from './core/cards.ts';
 import { verifyCredentials } from './core/feishuTransport.ts';
 import { setupAppViaQr } from './core/qrSetup.ts';
 import { listWindows } from './core/registry.ts';
-import { execOnWindow } from './core/remoteExec.ts';
-import { DEFAULT_SETTINGS, type BridgeSettings, type Task, type WorkspaceInfo } from './core/types.ts';
+import { execOnWindow, invokeClaudeChatOnWindow } from './core/remoteExec.ts';
+import {
+  DEFAULT_SETTINGS,
+  TERMINAL_WORKSPACE_NAME,
+  type BridgeSettings,
+  type Task,
+  type WorkspaceInfo,
+} from './core/types.ts';
 import { firstLine, formatClock, formatDuration, truncate } from './core/util.ts';
 import { WindowAgent } from './core/windowAgent.ts';
 
@@ -76,14 +82,78 @@ function getWorkspaces(): WorkspaceInfo[] {
   return (vscode.workspace.workspaceFolders ?? []).map((f) => ({ name: f.name, path: f.uri.fsPath }));
 }
 
+/** Workspace to attribute a manual VS Code notification to (active editor's folder → first folder). */
+function activeWorkspacePath(): string | undefined {
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  const uri = vscode.window.activeTextEditor?.document.uri;
+  const folder = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
+  return (folder ?? folders[0])?.uri.fsPath;
+}
+
+function isPathWithin(root: string, target: string): boolean {
+  const rel = path.relative(path.resolve(root), path.resolve(target));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Deliver a Feishu quoted follow-up into this window's Claude Code chat UI using
+ * the Claude Code extension's built-in open-session-with-initial-prompt command.
+ * Only works when this window owns the target workspace and the extension is installed.
+ */
+async function deliverClaudeChatInThisWindow(request: {
+  workspace: string;
+  sessionId: string;
+  prompt: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const target = path.resolve(request.workspace);
+  const owns = getWorkspaces().some((w) => isPathWithin(w.path, target));
+  if (!owns) return { ok: false, error: `本窗口没有打开工作区 ${path.basename(request.workspace)}` };
+  try {
+    await vscode.commands.executeCommand('claude-vscode.editor.open', request.sessionId, request.prompt);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: `调用 Claude Code 扩展失败：${errorMessage(error)}` };
+  }
+}
+
+/** Virtual workspace `terminal-cli`: configurable dir → latest terminal hook cwd → home. */
+function terminalWorkspaceInfo(): WorkspaceInfo {
+  let dir = '';
+  try {
+    const cfg = vscode.workspace.getConfiguration('feishuBridge');
+    dir = String(cfg.get<string>('terminalWorkspace', '') ?? '').trim();
+  } catch {
+    /* ignore */
+  }
+  if (!dir && bridgeHomeDir) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(path.join(bridgeHomeDir, 'data', 'terminal-workspace.json'), 'utf8'));
+      if (saved && typeof saved.workspace === 'string' && saved.workspace.trim()) dir = saved.workspace.trim();
+    } catch {
+      /* no terminal hook yet */
+    }
+  }
+  if (!dir) dir = os.homedir();
+  if (dir === '~') dir = os.homedir();
+  else if (dir.startsWith('~/')) dir = path.join(os.homedir(), dir.slice(2));
+  dir = path.resolve(dir);
+  try {
+    if (!fs.statSync(dir).isDirectory()) dir = os.homedir();
+  } catch {
+    dir = os.homedir();
+  }
+  return { name: TERMINAL_WORKSPACE_NAME, path: dir, virtual: true };
+}
+
 /**
  * Every workspace folder of every VS Code window sharing this bridge home,
  * annotated with the owning window. Local folders come first so duplicate
- * paths resolve to this window.
+ * paths resolve to this window. A virtual `terminal-cli` workspace (no
+ * windowId, runs locally in the primary host) is appended for terminal tasks.
  */
 function getBridgeWorkspaces(): WorkspaceInfo[] {
   const local = getWorkspaces().map((w) => ({ ...w, windowId: localWindowId || undefined }));
-  if (!localWindowId || !bridgeHomeDir) return local;
+  if (!localWindowId || !bridgeHomeDir) return [...local, terminalWorkspaceInfo()];
   const merged: WorkspaceInfo[] = [...local];
   const seen = new Set(local.map((w) => w.path));
   for (const reg of listWindows(bridgeHomeDir)) {
@@ -94,6 +164,8 @@ function getBridgeWorkspaces(): WorkspaceInfo[] {
       merged.push({ name: w.name || path.basename(w.path), path: w.path, windowId: reg.windowId });
     }
   }
+  // Virtual terminal workspace appended last; it has no windowId so TaskManager runs it locally.
+  if (!merged.some((w) => w.virtual)) merged.push(terminalWorkspaceInfo());
   return merged;
 }
 
@@ -177,6 +249,11 @@ function readSettings(appSecret: string): BridgeSettings {
     keepSessionHistory: cfg.get<boolean>('keepSessionHistory', true) !== false,
     requireMentionInGroup: cfg.get<boolean>('requireMentionInGroup', true) !== false,
     notifyChatIds: (cfg.get<string[]>('notifyChatIds', []) ?? []).map((s) => String(s).trim()).filter(Boolean),
+    notifyFinishMinSeconds: Math.max(
+      0,
+      Number(cfg.get<number>('notifyFinishMinSeconds', DEFAULT_SETTINGS.notifyFinishMinSeconds)) || 0,
+    ),
+    deliverQuotedToVsCodeChat: cfg.get<boolean>('deliverQuotedToVsCodeChat', true) !== false,
     transcribeVoice: cfg.get<boolean>('transcribeVoice', true) !== false,
   };
 }
@@ -494,6 +571,16 @@ async function becomePrimary(): Promise<void> {
           return { kill: () => undefined };
         }
         return execOnWindow(reg, request);
+      },
+      deliverClaudeChat: async (request) => {
+        const target = path.resolve(request.workspace);
+        const local = getWorkspaces().some((w) => isPathWithin(w.path, target));
+        if (local) return deliverClaudeChatInThisWindow(request);
+        const reg = [...listWindows(bridgeHomeDir)]
+          .reverse()
+          .find((r) => (r.workspaces || []).some((w) => isPathWithin(w.path, target)));
+        if (!reg) return { ok: false, error: `找不到打开工作区 ${path.basename(target)} 的 VS Code 窗口` };
+        return invokeClaudeChatOnWindow(reg, request);
       },
     });
   }
@@ -917,6 +1004,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       windowId: localWindowId,
       getWorkspaces,
       log: (line) => logFn(line),
+      deliverClaudeChat: deliverClaudeChatInThisWindow,
     });
     await windowAgent.start();
   } catch (error) {
@@ -1112,6 +1200,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             title: '连接测试（模拟模式）',
             body: '这是一条测试消息，已写入本地 mock-outbox.jsonl。',
             level: 'success',
+            workspace: activeWorkspacePath(),
           });
           vscode.window.showInformationMessage(`🧪 模拟模式正常，已记录（${r.messageId ?? 'ok'}）。`);
         } catch (error) {
@@ -1136,6 +1225,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           title: '飞书桥连接测试',
           body: `VS Code 已连通飞书 ✅\n机器人：${verify.botName || '(未知)'}\n时间：${formatClock(Date.now())}`,
           level: 'success',
+          workspace: activeWorkspacePath(),
         });
         vscode.window.showInformationMessage(
           `✅ 验证通过${verify.botName ? `（机器人：${verify.botName}）` : ''}，并已发送测试消息到飞书。`,
@@ -1163,7 +1253,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       });
       if (body === undefined || !body.trim()) return;
       try {
-        const r = await b.notify({ title: title.trim() || '来自 VS Code 的消息', body: body.trim(), level: 'info' });
+        const r = await b.notify({
+          title: title.trim() || '来自 VS Code 的消息',
+          body: body.trim(),
+          level: 'info',
+          workspace: activeWorkspacePath(),
+        });
         vscode.window.showInformationMessage(`已发送到飞书${r.messageId ? `（${r.messageId}）` : ''}`);
       } catch (error) {
         vscode.window.showErrorMessage(`发送失败：${errorMessage(error)}`);
@@ -1372,7 +1467,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const workspacePath =
       scope && typeof scope === 'object' && scope.uri && typeof scope.uri.fsPath === 'string'
         ? String(scope.uri.fsPath)
-        : undefined;
+        : activeWorkspacePath();
     if (kind === 'start') {
       if (mode !== 'all') return;
       const startEvent = e as vscode.TaskProcessStartEvent;

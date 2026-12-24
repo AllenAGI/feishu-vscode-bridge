@@ -110,6 +110,39 @@ export class OpenApiTransport implements Transport {
   private error = '';
   private stopped = false;
 
+  private static readonly REQUEST_TIMEOUT_MS = 12000;
+
+  private static httpWithTimeout(): lark.HttpInstance {
+    const base = lark.defaultHttpInstance;
+    const withTimeout = <T extends Record<string, any> | undefined>(opts?: T): any => ({
+      ...(opts ?? {}),
+      timeout: (opts as { timeout?: number } | undefined)?.timeout ?? OpenApiTransport.REQUEST_TIMEOUT_MS,
+    });
+    return {
+      request: (opts) => base.request(withTimeout(opts)),
+      get: (url, opts) => base.get(url, withTimeout(opts)),
+      delete: (url, opts) => base.delete(url, withTimeout(opts)),
+      head: (url, opts) => base.head(url, withTimeout(opts)),
+      options: (url, opts) => base.options(url, withTimeout(opts)),
+      post: (url, data, opts) => base.post(url, data, withTimeout(opts)),
+      put: (url, data, opts) => base.put(url, data, withTimeout(opts)),
+      patch: (url, data, opts) => base.patch(url, data, withTimeout(opts)),
+    } as lark.HttpInstance;
+  }
+
+  private async timedApi<T>(label: string, fn: () => Promise<T>): Promise<T> {
+    const started = Date.now();
+    try {
+      const result = await fn();
+      const elapsed = Date.now() - started;
+      if (elapsed >= 4000) this.opts.log(`${label}耗时 ${(elapsed / 1000).toFixed(1)}s`);
+      return result;
+    } catch (error) {
+      this.opts.log(`${label}失败（${Date.now() - started}ms）：${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    }
+  }
+
   constructor(opts: OpenApiTransportOptions) {
     this.opts = opts;
     const logger = {
@@ -127,6 +160,7 @@ export class OpenApiTransport implements Transport {
       loggerLevel: lark.LoggerLevel.error,
       logger,
       appType: lark.AppType.SelfBuild,
+      httpInstance: OpenApiTransport.httpWithTimeout(),
     });
   }
 
@@ -257,6 +291,7 @@ export class OpenApiTransport implements Transport {
       mentionedBot: chatType === 'p2p' ? true : mentionCount > 0,
       threadId,
       rootId: typeof msg.root_id === 'string' ? msg.root_id : undefined,
+      quotedMessageId: typeof msg.parent_id === 'string' && msg.parent_id ? msg.parent_id : undefined,
       audio,
     };
     await this.messageHandler?.(incoming);
@@ -299,14 +334,16 @@ export class OpenApiTransport implements Transport {
 
   async sendCard(target: SendTarget, card: object): Promise<string | undefined> {
     const receiveIdType = target.receiveIdType as 'open_id' | 'chat_id' | 'user_id' | 'email';
-    const resp = await this.client.im.message.create({
-      params: { receive_id_type: receiveIdType },
-      data: {
-        receive_id: target.receiveId,
-        msg_type: 'interactive',
-        content: JSON.stringify(card),
-      },
-    });
+    const resp = await this.timedApi('飞书发送消息', () =>
+      this.client.im.message.create({
+        params: { receive_id_type: receiveIdType },
+        data: {
+          receive_id: target.receiveId,
+          msg_type: 'interactive',
+          content: JSON.stringify(card),
+        },
+      }),
+    );
     this.checkResp(resp, '发送消息');
     return resp?.data?.message_id;
   }
@@ -316,14 +353,16 @@ export class OpenApiTransport implements Transport {
     card: object,
     opts?: { replyInThread?: boolean },
   ): Promise<string | undefined> {
-    const resp = await this.client.im.message.reply({
-      path: { message_id: messageId },
-      data: {
-        msg_type: 'interactive',
-        content: JSON.stringify(card),
-        ...(opts?.replyInThread ? { reply_in_thread: true } : {}),
-      },
-    });
+    const resp = await this.timedApi('飞书回复卡片', () =>
+      this.client.im.message.reply({
+        path: { message_id: messageId },
+        data: {
+          msg_type: 'interactive',
+          content: JSON.stringify(card),
+          ...(opts?.replyInThread ? { reply_in_thread: true } : {}),
+        },
+      }),
+    );
     this.checkResp(resp, '回复消息');
     return resp?.data?.message_id;
   }
@@ -341,10 +380,12 @@ export class OpenApiTransport implements Transport {
   }
 
   async patchCard(messageId: string, card: object): Promise<void> {
-    const resp = await this.client.im.message.patch({
-      path: { message_id: messageId },
-      data: { content: JSON.stringify(card) },
-    });
+    const resp = await this.timedApi('飞书更新卡片', () =>
+      this.client.im.message.patch({
+        path: { message_id: messageId },
+        data: { content: JSON.stringify(card) },
+      }),
+    );
     this.checkResp(resp, '更新卡片');
   }
 

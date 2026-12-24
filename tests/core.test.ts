@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -21,6 +21,7 @@ import { listWindows } from '../src/core/registry.ts';
 import { execOnWindow } from '../src/core/remoteExec.ts';
 import { TaskManager } from '../src/core/taskManager.ts';
 import { DEFAULT_SETTINGS, type BridgeSettings, type Task } from '../src/core/types.ts';
+import { rewriteLoopbackUrls } from '../src/core/mobileLinks.ts';
 import { normalizeVoiceCommand, resolveVoiceRuntime } from '../src/core/voice.ts';
 import { WindowAgent } from '../src/core/windowAgent.ts';
 
@@ -299,7 +300,12 @@ async function startBridge(
   overrides: Partial<BridgeSettings> = {},
   extra: {
     transcribeAudio?: (audio: Buffer) => Promise<string>;
-    extraWorkspaces?: Array<{ name: string; path: string }>;
+    extraWorkspaces?: Array<{ name: string; path: string; virtual?: boolean }>;
+    deliverClaudeChat?: (request: {
+      workspace: string;
+      sessionId: string;
+      prompt: string;
+    }) => Promise<{ ok: boolean; error?: string }>;
   } = {},
 ) {
   const home = tempDir('fb-home-');
@@ -314,12 +320,13 @@ async function startBridge(
     getWorkspaces: () => workspaces,
     log: () => undefined,
     transcribeAudio: extra.transcribeAudio,
+    deliverClaudeChat: extra.deliverClaudeChat,
   });
   cleanups.push(() => bridge.dispose());
   await bridge.start();
   const mock = bridge.transport as MockTransport;
   assert.ok(mock instanceof MockTransport);
-  return { bridge, mock, home, ws, settings };
+  return { bridge, mock, home, ws, settings, workspaces };
 }
 
 let msgSeq = 0;
@@ -1027,6 +1034,8 @@ test('voice command normalization maps short spoken commands and passes tasks th
   assert.equal(normalizeVoiceCommand('接入会话'), '/adopt');
   assert.equal(normalizeVoiceCommand('状态'), '/status');
   assert.equal(normalizeVoiceCommand('停止任务'), '/stop');
+  assert.equal(normalizeVoiceCommand('重试'), '/retry');
+  assert.equal(normalizeVoiceCommand('日志'), '/log');
   assert.equal(normalizeVoiceCommand('帮我看看 README 怎么写'), '帮我看看 README 怎么写');
   assert.equal(normalizeVoiceCommand('/agent claude'), '/agent claude');
 });
@@ -1180,67 +1189,96 @@ test('bridge: quick switch panel buttons and bare-name / natural-language switch
   await bridge.dispose();
 });
 
-test('bridge: group workspace binding persists and filters notifications/local tasks by workspace', async () => {
+test('bridge: each notification group only receives its /ws workspace (all agents/tasks); switching ws changes scope', async () => {
+  const binDir = tempDir('fb-bin-');
+  const codexShim = path.join(binDir, 'codex');
+  fs.writeFileSync(
+    codexShim,
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeAgent)} "$@"\n`,
+    'utf8',
+  );
+  fs.chmodSync(codexShim, 0o755);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${oldPath}`;
+  cleanups.push(() => {
+    process.env.PATH = oldPath;
+  });
   const wsAlpha = tempDir('fb-alpha-');
   const wsBeta = tempDir('fb-beta-');
   const { bridge, mock, home, ws } = await startBridge(
     { allowGroupChats: true },
     { extraWorkspaces: [{ name: 'alpha', path: wsAlpha }, { name: 'beta', path: wsBeta }] },
   );
-  const group = { chatId: 'oc_group', chatType: 'group', mentionedBot: true };
-  // Enable notifications in the group, then bind the group to the beta workspace.
-  await mock.injectMessage(incoming('/notify on', group));
-  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已开启本群通知'), 3000, 'notify on');
-  await mock.injectMessage(incoming('/ws beta', group));
-  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'ws beta');
-  assert.match(cardText(mock.lastRecord()!.card), /本群已开启通知/);
-
-  // Notification for the demo workspace is skipped (group bound to beta, no private duplicate).
-  const before = mock.records.length;
-  const skipped = await bridge.notify({ title: 'demo note', body: 'x', workspace: ws });
-  assert.equal(skipped.skipped, true);
-  assert.equal(
-    mock.records.slice(before).filter((r) => r.kind === 'send' || r.kind === 'reply').length,
-    0,
-    'no card for a workspace the group is not bound to',
+  const groupA = { chatId: 'oc_group_a', chatType: 'group', mentionedBot: true };
+  const groupB = { chatId: 'oc_group_b', chatType: 'group', mentionedBot: true };
+  // /notify on binds the group's current workspace; later /ws switches its notification scope.
+  await mock.injectMessage(incoming('/notify on', groupA));
+  await mock.injectMessage(incoming('/notify on', groupB));
+  await waitFor(
+    () => mock.records.filter((r) => cardText(r.card).includes('已开启本群通知')).length >= 2,
+    3000,
+    'notify on both groups',
   );
+  await mock.injectMessage(incoming('/ws beta', groupA));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'group A -> beta');
+  assert.match(cardText(mock.lastRecord()!.card), /只接收 \*\*beta\*\* 工作区/);
+  await mock.injectMessage(incoming('/agent claude', groupB));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换 Agent'), 3000, 'group B agent claude');
+  // groupA is bound to beta; groupB stays on the default demo workspace.
 
-  // Notification for beta reaches the group.
-  const sent = await bridge.notify({ title: 'beta note', body: 'y', workspace: wsBeta });
-  assert.ok(sent.messageId);
-  assert.ok(
+  const sendsSince = (from: number) =>
     mock.records
-      .slice(before)
-      .some((r) => r.kind === 'send' && r.target?.receiveId === 'oc_group' && cardText(r.card).includes('beta note')),
-  );
+      .slice(from)
+      .filter((r) => r.kind === 'send')
+      .map((r) => `${r.target?.receiveIdType}:${r.target?.receiveId}`)
+      .sort();
 
-  // Local VS Code task in demo workspace sends no card to the beta-bound group.
-  const beforeTask = mock.records.length;
-  const taskA = bridge.dispatchLocalTask('demo local task', { workspace: ws, source: 'vscode' });
-  await waitFor(() => bridge.tasks.getTask(taskA.id)?.status === 'succeeded', 10000, 'demo local task done');
-  const taskACards = mock.records
-    .slice(beforeTask)
-    .filter((r) => ['send', 'reply', 'patch'].includes(r.kind) && cardText(r.card).includes(`任务 #${taskA.id}`));
-  assert.equal(taskACards.length, 0, 'demo task card must not be sent to beta-bound group');
+  // Notification for beta goes only to group A (never group B / private).
+  let before = mock.records.length;
+  let result = await bridge.notify({ title: 'note beta', body: 'x', workspace: wsBeta });
+  assert.ok(result.messageId);
+  assert.deepEqual(sendsSince(before), ['chat_id:oc_group_a']);
 
-  // Local VS Code task in beta workspace is created and patched in the group.
-  const beforeTaskB = mock.records.length;
-  const taskB = bridge.dispatchLocalTask('beta local task', { workspace: wsBeta, source: 'vscode' });
-  await waitFor(() => bridge.tasks.getTask(taskB.id)?.status === 'succeeded', 10000, 'beta local task done');
+  // Notification for demo workspace goes only to group B.
+  before = mock.records.length;
+  result = await bridge.notify({ title: 'note demo', body: 'x', workspace: ws });
+  assert.ok(result.messageId);
+  assert.deepEqual(sendsSince(before), ['chat_id:oc_group_b']);
+
+  // Notification for a workspace no group is bound to is skipped entirely.
+  before = mock.records.length;
+  result = await bridge.notify({ title: 'note alpha', body: 'x', workspace: wsAlpha });
+  assert.equal(result.skipped, true);
+  assert.deepEqual(sendsSince(before), []);
+
+  // Local tasks are mirrored only to the group bound to their workspace (any agent).
+  before = mock.records.length;
+  const betaTask = bridge.dispatchLocalTask('beta local task', { workspace: wsBeta, source: 'vscode', agent: 'codex' });
+  await waitFor(() => bridge.tasks.getTask(betaTask.id)?.status === 'succeeded', 10000, 'beta local task');
+  const betaSends = mock.records
+    .slice(before)
+    .filter((r) => r.kind === 'send' && cardText(r.card).includes(`任务 #${betaTask.id}`))
+    .map((r) => r.target?.receiveId);
+  assert.deepEqual(betaSends, ['oc_group_a']);
+  // Its updates patch only the card in group A.
   assert.ok(
-    mock.records
-      .slice(beforeTaskB)
-      .some((r) => r.kind === 'send' && r.target?.receiveId === 'oc_group' && cardText(r.card).includes(`任务 #${taskB.id}`)),
-  );
-  assert.ok(
-    mock.records
-      .slice(beforeTaskB)
-      .some((r) => r.kind === 'patch' && cardText(r.card).includes('beta local task')),
+    mock.records.some((r) => r.kind === 'patch' && cardText(r.card).includes('beta local task')),
   );
 
-  // Binding is persisted and restored by a fresh Bridge instance on the same home.
+  before = mock.records.length;
+  const demoTask = bridge.dispatchLocalTask('demo local task', { workspace: ws, source: 'vscode' });
+  await waitFor(() => bridge.tasks.getTask(demoTask.id)?.status === 'succeeded', 10000, 'demo local task');
+  const demoSends = mock.records
+    .slice(before)
+    .filter((r) => r.kind === 'send' && cardText(r.card).includes(`任务 #${demoTask.id}`))
+    .map((r) => r.target?.receiveId);
+  assert.deepEqual(demoSends, ['oc_group_b']);
+
+  // Chat workspace/agent prefs persist and are restored by a fresh Bridge.
   const prefs = JSON.parse(fs.readFileSync(path.join(home, 'data', 'chat-prefs.json'), 'utf8')) as any;
-  assert.equal(prefs['oc_group'].workspacePath, wsBeta);
+  assert.equal(prefs.oc_group_a.workspacePath, wsBeta);
+  assert.equal(prefs.oc_group_b.workspacePath, ws);
+  assert.equal(prefs.oc_group_b.agent, 'claude');
   const settings2 = makeSettings({ apiPort: 25000 + Math.floor(Math.random() * 1000), agent: 'custom' });
   const b2 = new Bridge({
     homeDir: home,
@@ -1252,6 +1290,710 @@ test('bridge: group workspace binding persists and filters notifications/local t
     ],
     log: () => undefined,
   });
-  assert.equal(b2.resolveChatWorkspace('oc_group')?.path, wsBeta);
+  assert.equal(b2.resolveChatWorkspace('oc_group_a')?.path, wsBeta);
+  assert.equal(b2.resolveChatWorkspace('oc_group_b')?.path, ws);
+  assert.equal(b2.currentAgent('oc_group_b'), 'claude');
+  await bridge.dispose();
+});
+
+test('bridge: quoting a task card routes follow-up and controls to that task context without switching chat/agent', async () => {
+  const binDir = tempDir('fb-bin-');
+  const shim = path.join(binDir, 'claude');
+  fs.writeFileSync(shim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeAgent)} "$@"\n`, 'utf8');
+  fs.chmodSync(shim, 0o755);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${oldPath}`;
+  cleanups.push(() => {
+    process.env.PATH = oldPath;
+  });
+  const wsBeta = tempDir('fb-beta-');
+  const { bridge, mock } = await startBridge(
+    { allowGroupChats: true, requireMentionInGroup: true, agent: 'claude' },
+    { extraWorkspaces: [{ name: 'beta', path: wsBeta }] },
+  );
+  const groupA = { chatId: 'oc_group_a', chatType: 'group', mentionedBot: true };
+  const groupB = { chatId: 'oc_group_b', chatType: 'group', mentionedBot: true };
+  await mock.injectMessage(incoming('/notify on', groupA));
+  await mock.injectMessage(incoming('/notify on', groupB));
+  await waitFor(
+    () => mock.records.filter((r) => cardText(r.card).includes('已开启本群通知')).length >= 2,
+    3000,
+    'notify on both',
+  );
+  // Both groups are on beta (so group B receives mirrored beta cards); group B uses a different agent.
+  await mock.injectMessage(incoming('/ws beta', groupA));
+  await mock.injectMessage(incoming('/ws beta', groupB));
+  await mock.injectMessage(incoming('/agent custom', groupB));
+  await waitFor(
+    () => cardText(mock.lastRecord()!.card).includes('已切换 Agent'),
+    3000,
+    'group B workspace beta + agent custom',
+  );
+  assert.equal(bridge.resolveChatWorkspace('oc_group_b')?.path, wsBeta);
+
+  // Task 1 is created in group A (beta + claude).
+  const msgA = incoming('base task', groupA);
+  await mock.injectMessage(msgA);
+  await waitFor(
+    () => bridge.tasks.tasks.some((t) => t.prompt === 'base task' && t.status === 'succeeded'),
+    10000,
+    'base task done',
+  );
+  const task1 = bridge.tasks.tasks.find((t) => t.prompt === 'base task')!;
+  assert.equal(task1.workspace, wsBeta);
+  assert.equal(task1.agent, 'claude');
+  assert.ok(task1.sessionId);
+  assert.ok((task1.cardMessageIds ?? []).length >= 2, 'origin reply card + mirror cards');
+
+  // Group B received a mirrored status card; quote it FROM group B (no @mention).
+  const mirrorB = mock.records.find(
+    (r) =>
+      r.kind === 'send' &&
+      r.target?.receiveId === 'oc_group_b' &&
+      cardText(r.card).includes(`任务 #${task1.id}`) &&
+      r.messageId !== msgA.messageId,
+  );
+  assert.ok(mirrorB, 'task card mirrored into group B');
+  const mirrorId = mirrorB!.messageId;
+
+  // Follow-up text quoting the mirror card: uses task1's workspace/agent/scope/session and routes to group A.
+  const followMsg = {
+    ...incoming('继续补充：加上日志', { chatId: 'oc_group_b', chatType: 'group', mentionedBot: false }),
+    quotedMessageId: mirrorId,
+  };
+  await mock.injectMessage(followMsg);
+  await waitFor(
+    () => bridge.tasks.tasks.some((t) => t.prompt === '继续补充：加上日志' && t.status === 'succeeded'),
+    10000,
+    'quoted follow-up done',
+  );
+  const task2 = bridge.tasks.tasks.find((t) => t.prompt === '继续补充：加上日志')!;
+  assert.equal(task2.workspace, wsBeta, 'follow-up uses quoted task workspace');
+  assert.equal(task2.agent, 'claude', 'follow-up uses quoted task agent, not group B agent');
+  assert.equal(task2.scopeId, task1.scopeId, 'follow-up keeps quoted session scope');
+  assert.equal(task2.chatId, 'oc_group_a', 'follow-up is routed to the corresponding chat');
+  assert.equal(task2.sessionId, task1.sessionId, 'follow-up resumes quoted task session');
+  assert.match(task2.result ?? '', /续接/);
+  // Origin chat A gets a top-level follow-up card in the corresponding chat.
+  assert.ok(
+    mock.records.some(
+      (r) =>
+        r.kind === 'send' &&
+        r.target?.receiveId === 'oc_group_a' &&
+        cardText(r.card).includes('继续补充：加上日志'),
+    ),
+    'follow-up card sent to corresponding chat',
+  );
+  // Group B also sees the follow-up status via mirror.
+  assert.ok(
+    mock.records.some(
+      (r) =>
+        r.kind === 'send' &&
+        r.target?.receiveId === 'oc_group_b' &&
+        cardText(r.card).includes('继续补充：加上日志'),
+    ),
+    'follow-up card mirrored into group B',
+  );
+
+  // Quoted /log targets the quoted task (not latest) and replies in the current group.
+  const logMsg = {
+    ...incoming('/log', { chatId: 'oc_group_b', chatType: 'group', mentionedBot: false }),
+    quotedMessageId: mirrorId,
+  };
+  await mock.injectMessage(logMsg);
+  await waitFor(
+    () =>
+      mock.records.some(
+        (r) => r.kind === 'reply' && r.replyTo === logMsg.messageId && cardText(r.card).includes('base task'),
+      ),
+    3000,
+    'quoted /log reply',
+  );
+
+  // Quoted /retry (no task id) re-runs the quoted task in its context.
+  const countBeforeRetry = bridge.tasks.tasks.length;
+  const retryMsg = {
+    ...incoming('/retry', { chatId: 'oc_group_b', chatType: 'group', mentionedBot: false }),
+    quotedMessageId: mirrorId,
+  };
+  await mock.injectMessage(retryMsg);
+  await waitFor(
+    () => bridge.tasks.tasks.length === countBeforeRetry + 1 && bridge.tasks.tasks[countBeforeRetry].status === 'succeeded',
+    10000,
+    'quoted /retry done',
+  );
+  const retryTask = bridge.tasks.tasks[countBeforeRetry];
+  assert.equal(retryTask.prompt, 'base task');
+  assert.equal(retryTask.workspace, wsBeta);
+  assert.equal(retryTask.agent, 'claude');
+  assert.equal(retryTask.sessionId, task1.sessionId);
+  assert.match(retryTask.result ?? '', /续接/);
+
+  // Quoted /stop controls only the quoted running task.
+  const longTask = bridge.dispatchLocalTask('LONG quoted stop', { workspace: wsBeta, agent: 'claude', source: 'vscode' });
+  await waitFor(() => bridge.tasks.getTask(longTask.id)?.status === 'running', 5000, 'long task running');
+  const longCard = [...mock.records]
+    .reverse()
+    .find((r) => r.kind === 'send' && cardText(r.card).includes(`任务 #${longTask.id}`));
+  assert.ok(longCard, 'long task card sent');
+  await waitFor(
+    () => bridge.tasks.getTask(longTask.id)?.cardMessageIds?.includes(longCard!.messageId) ?? false,
+    3000,
+    'long task card ids stored',
+  );
+  const stopMsg = {
+    ...incoming('停止', { chatId: 'oc_group_b', chatType: 'group', mentionedBot: false }),
+    quotedMessageId: longCard!.messageId,
+  };
+  await mock.injectMessage(stopMsg);
+  await waitFor(() => bridge.tasks.getTask(longTask.id)?.status === 'stopped', 5000, 'quoted task stopped');
+  assert.equal(bridge.tasks.getTask(task1.id)?.status, 'succeeded', 'other task untouched by quoted /stop');
+
+  // After switching group B to another workspace, quoting beta task cards is rejected with a /ws hint.
+  await mock.injectMessage(incoming('/ws demo', groupB));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'group B -> demo');
+  const taskCountBefore = bridge.tasks.tasks.length;
+  const mismatchMsg = {
+    ...incoming('cross workspace follow-up', { chatId: 'oc_group_b', chatType: 'group', mentionedBot: false }),
+    quotedMessageId: mirrorId,
+  };
+  await mock.injectMessage(mismatchMsg);
+  await waitFor(
+    () =>
+      mock.records.some(
+        (r) =>
+          r.kind === 'reply' &&
+          r.replyTo === mismatchMsg.messageId &&
+          cardText(r.card).includes('工作区不匹配') &&
+          cardText(r.card).includes('/ws beta'),
+      ),
+    3000,
+    'cross-workspace quote blocked',
+  );
+  const logMismatch = {
+    ...incoming('/log', { chatId: 'oc_group_b', chatType: 'group', mentionedBot: false }),
+    quotedMessageId: mirrorId,
+  };
+  await mock.injectMessage(logMismatch);
+  await waitFor(
+    () =>
+      mock.records.some(
+        (r) => r.kind === 'reply' && r.replyTo === logMismatch.messageId && cardText(r.card).includes('工作区不匹配'),
+      ),
+    3000,
+    'cross-workspace /log blocked',
+  );
+  assert.equal(bridge.tasks.tasks.length, taskCountBefore, 'blocked cross-workspace quotes create no tasks');
+  await bridge.dispose();
+});
+
+test('bridge: quoting a local task card continues it in the same workspace/agent/session and replies in current chat', async () => {
+  const wsBeta = tempDir('fb-beta-');
+  const { bridge, mock } = await startBridge(
+    { allowGroupChats: true, requireMentionInGroup: true, customArgs: [fakeAgent, '--resume', '{sessionId}', '{prompt}'] },
+    { extraWorkspaces: [{ name: 'beta', path: wsBeta }] },
+  );
+  const group = { chatId: 'oc_group', chatType: 'group', mentionedBot: true };
+  await mock.injectMessage(incoming('/ws beta', group));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'group -> beta');
+  await mock.injectMessage(incoming('/notify on', group));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已开启本群通知'), 3000, 'notify on');
+
+  const local = bridge.dispatchLocalTask('local base', { workspace: wsBeta, source: 'vscode' });
+  await waitFor(() => bridge.tasks.getTask(local.id)?.status === 'succeeded', 10000, 'local base done');
+  assert.equal(local.workspace, wsBeta);
+  assert.equal(local.agent, 'custom');
+  assert.ok(local.sessionId);
+  const card = mock.records.find(
+    (r) => r.kind === 'send' && r.target?.receiveId === 'oc_group' && cardText(r.card).includes(`任务 #${local.id}`),
+  );
+  assert.ok(card, 'local task card sent to group');
+
+  const followMsg = {
+    ...incoming('local followup', { chatId: 'oc_group', chatType: 'group', mentionedBot: false }),
+    quotedMessageId: card!.messageId,
+  };
+  await mock.injectMessage(followMsg);
+  await waitFor(
+    () => bridge.tasks.tasks.some((t) => t.prompt === 'local followup' && t.status === 'succeeded'),
+    10000,
+    'local followup done',
+  );
+  const follow = bridge.tasks.tasks.find((t) => t.prompt === 'local followup')!;
+  assert.equal(follow.workspace, wsBeta);
+  assert.equal(follow.agent, 'custom');
+  assert.equal(follow.chatId, 'oc_group');
+  assert.equal(follow.sessionId, local.sessionId);
+  assert.match(follow.result ?? '', /续接/);
+  assert.ok(
+    mock.records.some(
+      (r) =>
+        r.kind === 'send' &&
+        r.target?.receiveId === 'oc_group' &&
+        cardText(r.card).includes('local followup'),
+    ),
+    'local follow-up card appears in the current chat',
+  );
+  await bridge.dispose();
+});
+
+test('bridge: terminal-cli virtual workspace selection persists by key and follows latest terminal directory', async () => {
+  const termDir1 = tempDir('fb-term1-');
+  const termDir2 = tempDir('fb-term2-');
+  const { bridge, mock, home, workspaces } = await startBridge(
+    { allowGroupChats: true },
+    { extraWorkspaces: [{ name: 'terminal-cli', path: termDir1, virtual: true }] },
+  );
+  // /ws terminal-cli selects the virtual workspace (stored as a stable key, not a path).
+  await mock.injectMessage(incoming('/ws terminal-cli'));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'ws terminal-cli reply');
+  assert.match(cardText(mock.lastRecord()!.card), /terminal-cli/);
+  const prefs = JSON.parse(fs.readFileSync(path.join(home, 'data', 'chat-prefs.json'), 'utf8')) as any;
+  assert.equal(prefs.oc_chat.workspacePath, '@terminal-cli');
+  assert.equal(bridge.resolveChatWorkspace('oc_chat')?.name, 'terminal-cli');
+  assert.equal(bridge.resolveChatWorkspace('oc_chat')?.path, termDir1);
+
+  // When the latest terminal cwd changes, the same binding follows it.
+  workspaces[1].path = termDir2;
+  assert.equal(bridge.resolveChatWorkspace('oc_chat')?.path, termDir2);
+
+  // Tasks sent in this chat run locally in terminal-cli with the latest directory.
+  await mock.injectMessage(incoming('terminal cli task'));
+  await waitFor(
+    () => bridge.tasks.tasks.some((t) => t.prompt === 'terminal cli task' && t.status === 'succeeded'),
+    10000,
+    'terminal-cli task done',
+  );
+  const task = bridge.tasks.tasks.find((t) => t.prompt === 'terminal cli task')!;
+  assert.equal(task.workspaceName, 'terminal-cli');
+  assert.equal(task.workspace, termDir2);
+  assert.equal(task.windowId, undefined);
+  assert.equal(task.agent, 'custom');
+
+  // Panel button for terminal-cli uses the stable key and shows the virtual workspace.
+  await mock.injectMessage(incoming('/ws demo'));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'back to demo');
+  await mock.injectMessage(incoming('/panel'));
+  assert.match(cardText(mock.lastRecord()!.card), /terminal-cli/);
+  const resp = await mock.injectAction({
+    operatorOpenId: 'ou_owner',
+    chatId: 'oc_chat',
+    value: { act: 'panel', kind: 'workspace', value: '@terminal-cli', scopeId: 'oc_chat' },
+  });
+  assert.equal(resp.toast?.type, 'success');
+  const prefs2 = JSON.parse(fs.readFileSync(path.join(home, 'data', 'chat-prefs.json'), 'utf8')) as any;
+  assert.equal(prefs2.oc_chat.workspacePath, '@terminal-cli');
+  await bridge.dispose();
+});
+
+test('bridge: quoted VS Code Claude notification is delivered into the VS Code chat UI', async () => {
+  const calls: Array<{ workspace: string; sessionId: string; prompt: string }> = [];
+  const { bridge, mock, ws } = await startBridge(
+    {},
+    {
+      deliverClaudeChat: async (request) => {
+        calls.push(request);
+        return { ok: true };
+      },
+    },
+  );
+  const sent = await bridge.notify({
+    title: 'Claude Code 完成 · demo',
+    body: 'ok',
+    workspace: ws,
+    sessionId: 'sess-vscode-123',
+    agent: 'claude',
+    source: 'vscode',
+  });
+  assert.ok(sent.messageId);
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('帮我看下这个报错'), quotedMessageId: sent.messageId });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('已投递到 VS Code Claude 聊天')),
+    5000,
+    'VS Code delivery ack',
+  );
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], { workspace: ws, sessionId: 'sess-vscode-123', prompt: '帮我看下这个报错' });
+  assert.equal(bridge.tasks.tasks.length, 0, 'delivered message must not create a headless task');
+  await bridge.dispose();
+});
+
+test('bridge: VS Code delivery failure falls back to a headless quoted follow-up task', async () => {
+  const { bridge, mock, ws } = await startBridge(
+    {},
+    { deliverClaudeChat: async () => ({ ok: false, error: 'Claude Code 扩展不可用' }) },
+  );
+  const sent = await bridge.notify({
+    title: 'Claude Code 完成 · demo',
+    body: 'ok',
+    workspace: ws,
+    sessionId: 'sess-vscode-fail',
+    agent: 'claude',
+    source: 'vscode',
+  });
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('继续排查'), quotedMessageId: sent.messageId });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('VS Code 聊天投递失败，改走后台任务')),
+    5000,
+    'delivery failure note',
+  );
+  await waitFor(
+    () => bridge.tasks.tasks.some((t) => t.prompt === '继续排查' && t.status === 'succeeded'),
+    10000,
+    'fallback headless task done',
+  );
+  await bridge.dispose();
+});
+
+test('bridge: quoting a terminal/chat completion card continues its session in terminal-cli', async () => {
+  const binDir = tempDir('fb-bin-');
+  const shim = path.join(binDir, 'claude');
+  fs.writeFileSync(shim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeAgent)} "$@"\n`, 'utf8');
+  fs.chmodSync(shim, 0o755);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${oldPath}`;
+  cleanups.push(() => {
+    process.env.PATH = oldPath;
+  });
+  const termDir = tempDir('fb-term-');
+  const { bridge, mock, home } = await startBridge(
+    { allowGroupChats: true, requireMentionInGroup: true, agent: 'claude' },
+    { extraWorkspaces: [{ name: 'terminal-cli', path: termDir, virtual: true }] },
+  );
+  const group = { chatId: 'oc_group', chatType: 'group', mentionedBot: true };
+  await mock.injectMessage(incoming('/ws terminal-cli', group));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'group -> terminal-cli');
+  await mock.injectMessage(incoming('/notify on', group));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已开启本群通知'), 3000, 'notify on');
+
+  // Terminal hook calls notify with session_id + cwd (source=terminal).
+  const sent = await bridge.notify({
+    title: 'Claude Code 完成（终端） · term',
+    body: '**来源**：终端\n\nsummary',
+    level: 'success',
+    workspace: termDir,
+    sessionId: 'ext-sess-123',
+    agent: 'claude',
+    source: 'terminal',
+  });
+  assert.ok(sent.messageId);
+  // Terminal cwd recorded for the virtual terminal-cli workspace.
+  const termFile = JSON.parse(fs.readFileSync(path.join(home, 'data', 'terminal-workspace.json'), 'utf8')) as any;
+  assert.equal(termFile.workspace, termDir);
+  // Quoted context persisted.
+  const ctxFile = JSON.parse(fs.readFileSync(path.join(home, 'data', 'quoted-contexts.json'), 'utf8')) as any;
+  assert.equal(ctxFile[sent.messageId!].sessionId, 'ext-sess-123');
+
+  // Quoting the card (without @mention) + text continues the session via terminal-cli.
+  const quoteMsg = {
+    ...incoming('继续终端会话', { chatId: 'oc_group', chatType: 'group', mentionedBot: false }),
+    quotedMessageId: sent.messageId,
+  };
+  await mock.injectMessage(quoteMsg);
+  await waitFor(
+    () => bridge.tasks.tasks.some((t) => t.prompt === '继续终端会话' && t.status === 'succeeded'),
+    10000,
+    'terminal quoted follow-up done',
+  );
+  const task = bridge.tasks.tasks.find((t) => t.prompt === '继续终端会话')!;
+  assert.equal(task.workspace, termDir);
+  assert.equal(task.workspaceName, 'terminal-cli');
+  assert.equal(task.agent, 'claude');
+  assert.equal(task.sessionId, 'ext-sess-123');
+  assert.match(task.result ?? '', /续接 ext-sess-123/);
+  assert.equal(task.chatId, 'oc_group');
+  assert.ok(
+    mock.records.some(
+      (r) =>
+        r.kind === 'send' &&
+        r.target?.receiveId === 'oc_group' &&
+        cardText(r.card).includes('继续终端会话'),
+    ),
+    'quoted terminal follow-up card appears in the current chat',
+  );
+
+  // Quoted /status shows the terminal context; /stop explains it is not a bridge-managed task.
+  const statusMsg = {
+    ...incoming('/status', { chatId: 'oc_group', chatType: 'group', mentionedBot: false }),
+    quotedMessageId: sent.messageId,
+  };
+  await mock.injectMessage(statusMsg);
+  await waitFor(
+    () =>
+      mock.records.some(
+        (r) => r.kind === 'reply' && r.replyTo === statusMsg.messageId && cardText(r.card).includes('ext-sess-123'),
+      ),
+    3000,
+    'quoted terminal /status',
+  );
+  const stopMsg = {
+    ...incoming('/stop', { chatId: 'oc_group', chatType: 'group', mentionedBot: false }),
+    quotedMessageId: sent.messageId,
+  };
+  await mock.injectMessage(stopMsg);
+  await waitFor(
+    () =>
+      mock.records.some(
+        (r) => r.kind === 'reply' && r.replyTo === stopMsg.messageId && cardText(r.card).includes('无法直接停止'),
+      ),
+    3000,
+    'quoted terminal /stop hint',
+  );
+  await bridge.dispose();
+});
+
+test('terminal hook scripts: Claude terminal/vscode payloads, bridge-task skip, and Codex notify', () => {
+  const claudeHook = path.join(here, '..', 'scripts', 'feishu-stop-notify.py');
+  const codexHook = path.join(here, '..', 'scripts', 'feishu-codex-notify.py');
+  const run = (script: string, args: string[], input: string | undefined, env: Record<string, string>) =>
+    execFileSync('python3', [script, ...args], {
+      input,
+      env: { ...process.env, FEISHU_HOOK_DRY_RUN: '1', ...env },
+      encoding: 'utf8',
+    });
+  const projectDir = tempDir('fb-hook-');
+
+  const claudeTerminal = JSON.parse(
+    run(claudeHook, [], JSON.stringify({ cwd: projectDir, session_id: 'sess-term', transcript_path: '' }), {
+      CLAUDE_CODE_ENTRYPOINT: 'cli',
+    }),
+  );
+  assert.equal(claudeTerminal.source, 'terminal');
+  assert.equal(claudeTerminal.agent, 'claude');
+  assert.equal(claudeTerminal.sessionId, 'sess-term');
+  assert.equal(claudeTerminal.workspace, projectDir);
+  assert.match(claudeTerminal.title, /终端/);
+
+  const claudeVscode = JSON.parse(
+    run(claudeHook, [], JSON.stringify({ cwd: projectDir, session_id: 'sess-vs', transcript_path: '' }), {
+      CLAUDE_CODE_ENTRYPOINT: 'claude-vscode',
+    }),
+  );
+  assert.equal(claudeVscode.source, 'vscode');
+  assert.equal(claudeVscode.sessionId, 'sess-vs');
+
+  const skipped = run(claudeHook, [], JSON.stringify({ cwd: projectDir, session_id: 'sess-task' }), {
+    CLAUDE_CODE_ENTRYPOINT: 'cli',
+    FEISHU_BRIDGE_TASK_ID: '12',
+  });
+  assert.equal(skipped.trim(), '');
+
+  const codex = JSON.parse(
+    run(
+      codexHook,
+      [JSON.stringify({ type: 'agent-turn-complete', 'thread-id': 'tid-term', cwd: projectDir, 'last-assistant-message': 'done' })],
+      undefined,
+      {},
+    ),
+  );
+  assert.equal(codex.source, 'terminal');
+  assert.equal(codex.agent, 'codex');
+  assert.equal(codex.sessionId, 'tid-term');
+  assert.equal(codex.workspace, projectDir);
+  assert.match(codex.title, /Codex 完成/);
+});
+
+test('sanitizeFeishuMarkdown: flexible table formats (one-dash separator, no-header grid, blockquote, truncated rows)', () => {
+  assert.equal(sanitizeFeishuMarkdown('| A | B |\n| - | - |\n| 1 | 2 |'), '- **A**：1 · **B**：2\n');
+  assert.equal(
+    sanitizeFeishuMarkdown('| A | B |\n| 1 | 2 |\n| 3 | 4 |'),
+    '- **A**：1 · **B**：2\n- **A**：3 · **B**：4\n',
+  );
+  assert.equal(
+    sanitizeFeishuMarkdown('> | 位置 | 内容 |\n> | --- | --- |\n> | a | b |\n> | c | d |'),
+    '- **位置**：a · **内容**：b\n- **位置**：c · **内容**：d\n',
+  );
+  // A table cut off by truncation (no header/separator) still renders as readable bullets.
+  assert.equal(sanitizeFeishuMarkdown('| A | B |\n| 1 | 2 |\n| 3 | 4 |'), '- **A**：1 · **B**：2\n- **A**：3 · **B**：4\n');
+  // Normal prose with a pipe is left alone.
+  assert.equal(sanitizeFeishuMarkdown('a | b just text'), 'a | b just text');
+});
+
+test('mobileLinks: rewrite loopback URLs using LAN host + port map, preserving markdown and unknown ports', () => {
+  const cfg = { host: '192.168.1.5', ports: { '3978': 13978, '8080': 18080, '8787': 18787 } };
+  assert.equal(
+    rewriteLoopbackUrls(
+      '打开 **http://127.0.0.1:3978/** 或 http://localhost:8080/a?b=1#c，以及 http://127.0.0.1:9999/keep 和 https://localhost:8787/x',
+      cfg,
+    ),
+    '打开 **http://192.168.1.5:13978/** 或 http://192.168.1.5:18080/a?b=1#c，以及 http://127.0.0.1:9999/keep 和 https://192.168.1.5:18787/x',
+  );
+  assert.equal(rewriteLoopbackUrls('http://127.0.0.1:3978/x', null), 'http://127.0.0.1:3978/x');
+});
+
+test('bridge: mobile-lan.json rewrites loopback links in task cards and notify cards', async () => {
+  const { bridge, mock, home } = await startBridge();
+  fs.writeFileSync(
+    path.join(home, 'data', 'mobile-lan.json'),
+    JSON.stringify({ host: '192.168.1.5', ports: { '3978': 13978, '8080': 18080 } }),
+    'utf8',
+  );
+  const task = bridge.dispatchLocalTask('访问 http://127.0.0.1:3978/demo 和 http://localhost:8080/x', {
+    source: 'vscode',
+  });
+  await waitFor(() => bridge.tasks.getTask(task.id)?.status === 'succeeded', 10000, 'url task done');
+  const cardTexts = mock.records
+    .filter((r) => r.card && JSON.stringify(r.card).includes('http'))
+    .map((r) => JSON.stringify(r.card));
+  const finalWithUrls = cardTexts.find(
+    (t) => t.includes('**结果**') && t.includes('http://192.168.1.5:13978/demo'),
+  );
+  assert.ok(finalWithUrls, 'task card should contain LAN links');
+  const resultPart = finalWithUrls.split('**结果**')[1] ?? '';
+  assert.ok(resultPart.includes('http://192.168.1.5:18080/x'), 'second URL should be rewritten');
+  assert.ok(!resultPart.includes('http://127.0.0.1:3978'), 'result section should not keep loopback URL');
+  assert.ok(!resultPart.includes('http://localhost:8080'), 'result section should not keep localhost URL');
+  const before = mock.records.length;
+  await bridge.notify({ title: '网页', body: '打开 **http://127.0.0.1:3978/** 和 http://127.0.0.1:9000/none' });
+  const notifyCardJson = JSON.stringify(
+    mock.records.slice(before).find((r) => r.kind === 'send' && r.card && JSON.stringify(r.card).includes('打开')),
+  );
+  assert.ok(notifyCardJson.includes('http://192.168.1.5:13978/'));
+  assert.ok(notifyCardJson.includes('http://127.0.0.1:9000/none'));
+  await bridge.dispose();
+});
+
+test('bridge: group notifications default on (auto-subscribe) and /notify off/on opt out/in', async () => {
+  const wsBeta = tempDir('fb-beta-');
+  const { bridge, mock, home } = await startBridge(
+    { allowGroupChats: true },
+    { extraWorkspaces: [{ name: 'beta', path: wsBeta }] },
+  );
+  const group = { chatId: 'oc_default_on', chatType: 'group', mentionedBot: true };
+  // Just switching workspace in a new group should auto-subscribe notifications (default on).
+  await mock.injectMessage(incoming('/ws beta', group));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'ws beta');
+  assert.match(cardText(mock.lastRecord()!.card), /本群已开启通知/);
+  const targetsFile = () => JSON.parse(fs.readFileSync(path.join(home, 'data', 'notify-targets.json'), 'utf8')) as any[];
+  assert.ok(targetsFile().some((t) => t.receiveId === 'oc_default_on'), 'group auto-subscribed');
+
+  // Local task for beta is pushed to the group without any /notify on.
+  let before = mock.records.length;
+  const t1 = bridge.dispatchLocalTask('default notify task', { workspace: wsBeta, source: 'vscode' });
+  await waitFor(() => bridge.tasks.getTask(t1.id)?.status === 'succeeded', 10000, 'task 1');
+  assert.ok(
+    mock.records
+      .slice(before)
+      .some((r) => r.kind === 'send' && r.target?.receiveId === 'oc_default_on' && cardText(r.card).includes(`任务 #${t1.id}`)),
+    'task card sent to auto-subscribed group',
+  );
+
+  // /notify off opts out persistently; a later group message must not auto re-subscribe.
+  await mock.injectMessage(incoming('/notify off', group));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已关闭本群通知'), 3000, '/notify off');
+  const disabled = JSON.parse(fs.readFileSync(path.join(home, 'data', 'notify-disabled.json'), 'utf8')) as string[];
+  assert.ok(disabled.includes('oc_default_on'));
+  await mock.injectMessage(incoming('/ws beta', group));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'ws after off');
+  assert.match(cardText(mock.lastRecord()!.card), /本群通知已关闭/);
+  assert.ok(!targetsFile().some((t) => t.receiveId === 'oc_default_on'), 'still not subscribed after group message');
+  before = mock.records.length;
+  const t2 = bridge.dispatchLocalTask('disabled notify task', { workspace: wsBeta, source: 'vscode' });
+  await waitFor(() => bridge.tasks.getTask(t2.id)?.status === 'succeeded', 10000, 'task 2');
+  assert.ok(
+    !mock.records
+      .slice(before)
+      .some((r) => r.kind === 'send' && r.target?.receiveId === 'oc_default_on' && cardText(r.card).includes(`任务 #${t2.id}`)),
+    'disabled group should not receive notifications',
+  );
+
+  // /notify on re-enables and removes the opt-out.
+  await mock.injectMessage(incoming('/notify on', group));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已开启本群通知'), 3000, '/notify on');
+  assert.ok(targetsFile().some((t) => t.receiveId === 'oc_default_on'));
+  const disabled2 = JSON.parse(fs.readFileSync(path.join(home, 'data', 'notify-disabled.json'), 'utf8')) as string[];
+  assert.ok(!disabled2.includes('oc_default_on'));
+  before = mock.records.length;
+  const t3 = bridge.dispatchLocalTask('re-enabled notify task', { workspace: wsBeta, source: 'vscode' });
+  await waitFor(() => bridge.tasks.getTask(t3.id)?.status === 'succeeded', 10000, 'task 3');
+  assert.ok(
+    mock.records
+      .slice(before)
+      .some((r) => r.kind === 'send' && r.target?.receiveId === 'oc_default_on' && cardText(r.card).includes(`任务 #${t3.id}`)),
+    'task card sent to re-enabled group',
+  );
+  await bridge.dispose();
+});
+
+test('bridge: a message sent while the chat task is running becomes a side question', async () => {
+  const { bridge, mock } = await startBridge({ maxConcurrentTasks: 1 });
+  await mock.injectMessage(incoming('LONG 后台任务'));
+  await waitFor(() => bridge.tasks.latestTask()?.status === 'running', 5000, 'main task running');
+  const main = bridge.tasks.latestTask()!;
+  assert.equal(bridge.tasks.tasks.length, 1);
+
+  const before = mock.records.length;
+  await mock.injectMessage(incoming('现在做到哪一步了？'));
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'patch' && cardText(r.card).includes('Side question 回答') && cardText(r.card).includes('现在做到哪一步了？')),
+    8000,
+    'side question answer card',
+  );
+  // The ack card was sent immediately as a reply, then patched with the answer.
+  assert.ok(
+    mock.records
+      .slice(before)
+      .some((r) => r.kind === 'reply' && cardText(r.card).includes(`Side question · 任务 #${main.id} 继续运行`)),
+    'side question ack reply',
+  );
+  assert.equal(bridge.tasks.getTask(main.id)?.status, 'running', 'main task keeps running');
+  assert.equal(bridge.tasks.tasks.length, 1, 'side question does not enqueue a task');
+  assert.equal(bridge.tasks.counts().queued, 0, 'side question does not queue behind the main task');
+
+  bridge.stopTask(main.id);
+  await waitFor(() => bridge.tasks.getTask(main.id)?.status === 'stopped', 5000, 'main task stopped after check');
+  await bridge.dispose();
+});
+
+test('bridge: long-running tasks send a fresh completion alert (card patch itself is silent)', async () => {
+  const wsBeta = tempDir('fb-finish-');
+  const { bridge, mock, settings } = await startBridge(
+    { allowGroupChats: true, notifyFinishMinSeconds: 0 },
+    { extraWorkspaces: [{ name: 'beta', path: wsBeta }] },
+  );
+  const group = { chatId: 'oc_finish_alert', chatType: 'group', mentionedBot: true };
+  await mock.injectMessage(incoming('/ws beta', group));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'ws beta');
+
+  let before = mock.records.length;
+  const t1 = bridge.dispatchLocalTask('check completion alert', { workspace: wsBeta, source: 'vscode' });
+  await waitFor(() => bridge.tasks.getTask(t1.id)?.status === 'succeeded', 10000, 'task 1');
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some(
+          (r) =>
+            r.kind === 'send' &&
+            r.target?.receiveId === 'oc_finish_alert' &&
+            cardText(r.card).includes(`任务 #${t1.id} 任务完成`),
+        ),
+    5000,
+    'completion alert sent as a new top-level message',
+  );
+
+  // With a positive threshold, instant tasks only patch their card and do not add a second message.
+  settings.notifyFinishMinSeconds = 10;
+  before = mock.records.length;
+  const t2 = bridge.dispatchLocalTask('short task stays quiet', { workspace: wsBeta, source: 'vscode' });
+  await waitFor(() => bridge.tasks.getTask(t2.id)?.status === 'succeeded', 10000, 'task 2');
+  await new Promise((r) => setTimeout(r, 250));
+  assert.ok(
+    !mock.records
+      .slice(before)
+      .some((r) => r.kind === 'send' && cardText(r.card).includes(`任务 #${t2.id} 任务完成`)),
+    'short task should not send a completion alert below the threshold',
+  );
   await bridge.dispose();
 });

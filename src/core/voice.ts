@@ -46,6 +46,8 @@ export function normalizeVoiceCommand(raw: string): string {
   if (/^(session|会话|当前会话|查看会话|显示会话|查看当前会话)$/.test(compact)) return '/session';
   if (/^(list|列表|任务列表|最近任务|看看任务)$/.test(compact)) return '/list';
   if (/^(stop|停止|停下|停|停止任务|停下任务|停一下|停止全部任务)$/.test(compact)) return '/stop';
+  if (/^(retry|重试|重新执行|重试任务|再试一次|再来一次)$/.test(compact)) return '/retry';
+  if (/^(log|日志|查看日志|任务日志)$/.test(compact)) return '/log';
   if (/^(notify|通知|通知设置|查看通知|通知列表)$/.test(compact)) return '/notify';
   if (/^(关闭|关掉|关)(本群|群)?通知$/.test(compact)) return '/notify off';
   if (/^(开启|打开|开)(本群|群)?通知$/.test(compact)) return '/notify on';

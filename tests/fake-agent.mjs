@@ -4,6 +4,7 @@
 const argv = process.argv.slice(2);
 const prompt = argv.length ? argv[argv.length - 1] : '';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sideQuestion = prompt.includes('【Side question');
 
 let resumedId;
 const resumeFlag = argv.indexOf('--resume');
@@ -15,7 +16,7 @@ function emit(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
-if (prompt.includes('FAIL')) {
+if (!sideQuestion && prompt.includes('FAIL')) {
   emit({ type: 'system', subtype: 'init', model: 'fake-model', session_id: sessionId });
   await sleep(50);
   emit({ type: 'assistant', message: { content: [{ type: 'text', text: '尝试执行…' }] } });
@@ -24,13 +25,13 @@ if (prompt.includes('FAIL')) {
   process.exit(0);
 }
 
-if (prompt.includes('ERROR')) {
+if (!sideQuestion && prompt.includes('ERROR')) {
   process.stdout.write('about to fail\n');
   process.stderr.write('boom: something went wrong\n');
   process.exit(3);
 }
 
-if (prompt.includes('LONG')) {
+if (!sideQuestion && prompt.includes('LONG')) {
   emit({ type: 'system', subtype: 'init', model: 'fake-model', session_id: sessionId });
   emit({ type: 'assistant', message: { content: [{ type: 'text', text: '长时间任务开始' }] } });
   const timer = setInterval(() => {
@@ -44,7 +45,7 @@ if (prompt.includes('LONG')) {
   process.exit(0);
 }
 
-if (prompt.includes('HANG')) {
+if (!sideQuestion && prompt.includes('HANG')) {
   emit({ type: 'system', subtype: 'init', model: 'fake-model', session_id: sessionId });
   emit({ type: 'assistant', message: { content: [{ type: 'text', text: '卡住了' }] } });
   await sleep(60000);

@@ -11,6 +11,12 @@ export interface WindowAgentOptions {
   windowId: string;
   getWorkspaces: () => WorkspaceInfo[];
   log: (line: string) => void;
+  /** Deliver a prompt into this window's Claude Code chat UI (only when this window owns the workspace). */
+  deliverClaudeChat?: (request: {
+    workspace: string;
+    sessionId: string;
+    prompt: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
 }
 
 interface RunningChild {
@@ -142,7 +148,38 @@ export class WindowAgent {
       await this.handleKill(req, res);
       return;
     }
+    if (req.method === 'POST' && url.pathname === '/claude-chat') {
+      await this.handleClaudeChat(req, res);
+      return;
+    }
     sendJson(res, 404, { ok: false, error: 'not found' });
+  }
+
+  private async handleClaudeChat(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    let body: any;
+    try {
+      body = await readBody(req);
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    const workspace = typeof body?.workspace === 'string' ? body.workspace.trim() : '';
+    const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+    const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+    if (!workspace || !sessionId || !prompt) {
+      sendJson(res, 400, { ok: false, error: '参数不完整：需要 workspace、sessionId、prompt' });
+      return;
+    }
+    if (!this.opts.deliverClaudeChat) {
+      sendJson(res, 200, { ok: false, error: '本窗口未启用 Claude Code 聊天投递' });
+      return;
+    }
+    try {
+      const result = await this.opts.deliverClaudeChat({ workspace, sessionId, prompt });
+      sendJson(res, 200, { ok: !!result?.ok, error: result?.error });
+    } catch (error) {
+      sendJson(res, 200, { ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
   }
 
   private async handleExec(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {

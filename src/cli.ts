@@ -140,7 +140,9 @@ function printHelp(): void {
       '  feishu-bridge task <任务内容> [--workspace 名称] [--agent claude|codex|custom]',
       '                                                在 VS Code 工作区派发一个 Agent 任务，完成后推送飞书',
       '  feishu-bridge notify <标题> [正文] [--level info|success|error|warning] [--workspace 名称|路径]',
-      '                                                向飞书推送一条状态提醒卡片（默认按当前目录识别工作区，用于群通知过滤）',
+      '                                                向飞书推送一条状态提醒卡片',
+      '        [--session-id ID] [--agent claude|codex|custom] [--source terminal|vscode|cli]',
+      '                                                附带会话上下文：以后引用这张卡片发文字即可续接该会话',
       '  feishu-bridge send <标题> [正文]              同 notify',
       '  feishu-bridge list                            列出最近任务',
       '  feishu-bridge log <任务号>                    查看任务日志',
@@ -192,7 +194,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === '--version' || command === '-v') {
-    process.stdout.write('feishu-bridge 0.13.0\n');
+    process.stdout.write('feishu-bridge 0.20.0\n');
     return;
   }
 
@@ -286,7 +288,10 @@ async function main(): Promise<void> {
       const body = positional.slice(2).join(' ').trim();
       const level = typeof flags.level === 'string' ? flags.level : 'info';
       const workspace = typeof flags.workspace === 'string' && flags.workspace ? flags.workspace : process.cwd();
-      const r = await api('POST', '/notify', { title, body, level, workspace });
+      const sessionId = typeof flags['session-id'] === 'string' && flags['session-id'] ? flags['session-id'] : undefined;
+      const agent = typeof flags.agent === 'string' && flags.agent ? flags.agent : undefined;
+      const source = typeof flags.source === 'string' && flags.source ? flags.source : undefined;
+      const r = await api('POST', '/notify', { title, body, level, workspace, sessionId, agent, source });
       if (wantJson) {
         process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
         return;

@@ -1,5 +1,46 @@
 import type { WindowRegistration } from './registry.ts';
 
+export interface ClaudeChatRequest {
+  workspace: string;
+  sessionId: string;
+  prompt: string;
+}
+
+/** Ask another VS Code window to deliver a prompt into its Claude Code chat UI. */
+export async function invokeClaudeChatOnWindow(
+  reg: WindowRegistration,
+  req: ClaudeChatRequest,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const response = await fetch(`http://127.0.0.1:${reg.port}/claude-chat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${reg.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await response.text().catch(() => '');
+    let data: any;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = undefined;
+    }
+    if (!response.ok) {
+      return {
+        ok: false,
+        error: (typeof data?.error === 'string' && data.error) || `执行窗口返回 HTTP ${response.status}${text ? `：${text.slice(0, 200)}` : ''}`,
+      };
+    }
+    if (!data || typeof data !== 'object') return { ok: false, error: '执行窗口返回无效响应' };
+    return { ok: !!data.ok, error: typeof data.error === 'string' ? data.error : undefined };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `无法连接执行窗口：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
 export interface RemoteExecRequest {
   taskId: number;
   command: string;

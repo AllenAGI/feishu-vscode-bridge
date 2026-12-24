@@ -33,3 +33,13 @@ mkdir -p "$HOME/.local/bin"
 chmod +x "$ROOT/dist/cli.js"
 ln -sf "$ROOT/dist/cli.js" "$HOME/.local/bin/feishu-bridge"
 echo "CLI 已链接：$HOME/.local/bin/feishu-bridge"
+
+chmod +x "$ROOT/scripts/feishu-codex-notify.py" 2>/dev/null || true
+ln -sf "$ROOT/scripts/feishu-codex-notify.py" "$HOME/.local/bin/feishu-codex-notify"
+echo "Codex 完成通知脚本已链接：$HOME/.local/bin/feishu-codex-notify"
+if [[ -d "$HOME/.claude" ]]; then
+  mkdir -p "$HOME/.claude/hooks"
+  cp "$ROOT/scripts/feishu-stop-notify.py" "$HOME/.claude/hooks/feishu-stop-notify.py"
+  chmod +x "$HOME/.claude/hooks/feishu-stop-notify.py"
+  echo "Claude Stop hook 已更新：$HOME/.claude/hooks/feishu-stop-notify.py"
+fi

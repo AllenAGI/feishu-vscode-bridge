@@ -16,17 +16,72 @@
 - 聊天命令：`/help`、`/status`、`/ws`（切换工作区）、`/agent`（切换 Agent）、`/list`、`/log`、`/stop`、`/retry`、`/id`。
 - 只接受 `allowedOpenIds` 里的用户；陌生人发消息会收到带自己 `open_id` 的授权提示，不会执行任何操作。
 
+**引用 VS Code Claude 卡片投递到 VS Code 聊天界面（v0.20.0）**
+
+- 在飞书里**引用来源为 VS Code Claude Code 的完成通知卡片**发文字时，桥不再在后台上新任务，而是把消息投递到对应 VS Code 窗口的 Claude 聊天界面：目标窗口的 `WindowAgent` 调用 Claude Code 扩展命令 `claude-vscode.editor.open(sessionId, initialPrompt)`，直接打开/续写该会话并显示你的消息；飞书侧回复「💻 已投递到 VS Code Claude 聊天」确认卡，完成后仍由 Stop Hook 推送结果通知卡片到飞书。
+- 支持主窗口和另一个注册的 VS Code 窗口（按通知记录的工作区找到持有该工作区的窗口）；仅处理 `source=vscode`、`agent=claude` 且带 `sessionId` 的引用上下文。
+- 设置 `feishuBridge.deliverQuotedToVsCodeChat` 默认 `true`，设为 `false` 可关闭；目标窗口未打开/未安装 Claude Code 扩展/投递失败时会回复「⚠️ VS Code 聊天投递失败，改走后台任务」并自动回退原来的 headless 续接，消息不会丢。
+- 终端 Claude Code / Codex 的交互 TUI 没有外部注入接口，引用终端通知卡仍走后台 `--resume` / `codex exec resume`（写入同一 session 记录，重开/恢复可见；Codex 活跃会话可能 thread-store conflict）。
+
+**卡片更新抗卡顿（v0.19.1）**
+
+- 飞书 OpenAPI 请求统一加 12 秒超时，并在耗时 ≥4 秒或失败时写入桥日志，避免一次网络/接口卡住让后续卡片更新无限排队。
+- 同一任务的卡片刷新改为单飞合并（single-flight）：进度刷新正在发送时只用「dirty」标记，完成后最多再发一次最新状态；任务结束时直接以终态收尾，避免旧进度 patch 排队把完成卡片拖后几分钟。
+- 首次任务卡片若 `replyCard` 失败/超时，自动改用顶层 `sendCard` 兜底；长任务完成/失败顶层提醒失败时自动重试一次。
+- 说明：引用续聊由独立 CLI 进程续接同一 session 时，它会把消息与回答写入对应 session 记录，重新打开/恢复该会话可见，但不会实时注入已打开的终端 TUI；VS Code Claude 通知卡已由 v0.20.0 改为投递到 VS Code 聊天界面。
+
+**Side question + 长任务完成提醒（v0.19.0）**
+
+- **Side question 不中断正在运行的任务**：如果对应聊天（或话题）已有任务在运行，直接再发普通文字不会打断主任务、也不会排在任务队列里，而是作为 **Side question**：主任务继续运行，桥另起一个只读的独立 Agent 进程（Claude `--permission-mode plan` / Codex `-s read-only`），带上主任务原始请求、最近进度与日志路径去回答你的问题，结果更新在单独的 Side question 卡片里。命令（`/stop`、`/log` 等）和切换 Agent / 工作区仍按原逻辑生效；引用任务卡片续聊也不变。
+- **长任务完成/失败补发顶层提醒**：飞书原地更新卡片（`patch`）不会触发新消息提醒，所以任务运行达到 `feishuBridge.notifyFinishMinSeconds`（默认 `10` 秒，设为 `0` 表示每个结束任务都提醒）后，在匹配该工作区的通知群再发一条顶层完成/失败提醒卡片（含摘要，同样改写手机链接）；短任务只更新原卡片，避免每个任务双消息。
+
+**群通知默认开启 + 引用续聊卡片直达对应聊天（v0.18.0）**
+
+- **群聊默认 `notify on`**：允许的用户在任意群里和机器人说话（发任务、`/ws`、`/panel` 等）时，该群会自动加入通知目标并绑定当前 `/ws` 工作区，不需要先发 `/notify on`；`/notify off` 会持久记住关闭（`data/notify-disabled.json`），之后该群消息不会自动重新开启，`/notify on` 可恢复。
+- **引用续聊 / 重试的新任务卡片改为对应聊天的顶层新消息**：不再挂在被引用消息下面的回复链里（之前 Feishu 会把它折叠在引用线程中不容易看到）。同工作区跨聊天引用时卡片直接发到原任务对应的聊天；本地任务引用时发在当前聊天；其他同工作区通知群仍收到镜像卡片。
+
+**更稳的表格渲染 + 手机可打开链接（v0.17.0）**
+
+- **表格兜底增强**：`sanitizeFeishuMarkdown` 现在兼容单横线分隔符（`| - | - |`）、对齐表头、无表头/截断的管道表格、引用块里的表格；终端 Claude / Codex 完成通知的摘要上限从 1200 提到 2600 字，减少表格被截断成残缺原始 `|` 的情况。Feishu 卡片 markdown 不支持原生表格，仍会转成 `- **列名**：值 · ...` 的可读列表。
+- **手机打开本机网页**：新增 `data/mobile-lan.json` 配置（`{ "host": "192.168.1.5", "ports": { "3978": 13978, "8792": 18792 } }`）；任务卡片的结果/错误/进度、以及 `notify` 通知正文里的 `http://127.0.0.1:PORT/...` / `http://localhost:PORT/...` 会自动改写成 `http://<host>:<映射端口>/...`，保留原路径/参数/markdown 格式，未配置映射的端口保持不变。
+  - 手机访问 WSL 里的本地服务时，在 Windows 上配置端口转发（`netsh interface portproxy` 0.0.0.0:外端口 → 127.0.0.1:代理端口）和仅 `LocalSubnet` 的防火墙放行；外端口不要直接转发到只接受 localhost Host/Origin 的服务。
+  - `scripts/mobile-lan-proxy.mjs` 是配套的就近反向代理：监听 `127.0.0.1:(外端口+30000)`（例如 13978→本机代理端口 43978），把 Host/Origin 改写为对应本地端口，把响应里的 `Access-Control-Allow-Origin` 还原成手机页面的 origin，并把 HTML/JSON 里的 `127.0.0.1/localhost:内端口` 改成 `host:外端口`（支持 Allen Studio 这类单文件前端 + 多个本地 API 服务）。用 systemd 用户服务 `feishu-bridge-mobile-proxy.service` 常驻；Windows portproxy 的 `connectport` 填 `外端口+30000`。
+- **非通知群提示**：v0.16.1 起在未 `/notify on` 的群切换 `/ws` 时，会提示“本群尚未开启通知：发 `/notify on` 后才会接收 X 工作区的任务提醒”。
+
+**按群工作区隔离通知与交互（v0.16.0；群通知自 v0.18.0 起默认开启，`/notify off` 才关闭）**
+
+- 每个开了 `/notify on` 的群只绑定一个工作区：只接收**该工作区所有 Agent（Claude / Codex / custom）的所有任务**状态更新（含该工作区的其他聊天、VS Code、终端 / CLI 发起的任务）和 `notify` 提醒，并原地更新镜像卡片。
+- 想让一个群接收/交互另一个工作区：在该群发 **`/ws <工作区>`**（或 `/panel` 点工作区按钮）；切换后该群的**通知范围和交互范围一起切换**（`/ws` 回复会提示“只接收 X 工作区的所有 Agent / 任务提醒与交互”）。
+- 跨工作区引用会被拦截：引用属于 A 工作区的任务/通知卡片时，如果当前群/聊天在 B 工作区，会回复「工作区不匹配」并提示先 `/ws A`，不会创建任务或执行控制；同一工作区内可以跨聊天、跨 Agent 引用续聊/控制。
+- `/notify on` 时如果该群还没有显式 `/ws`，会锁定当前默认工作区并写入 `data/chat-prefs.json`；`/notify` 列表会显示每个群绑定的工作区。
+- 私聊/无群配置时仍回退默认私聊通知；有群目标时不再单独私聊副本。
+
+**终端任务支持 + terminal-cli 虚拟工作区（v0.15.0）**
+
+- **终端 Claude Code / Codex CLI 也能推送状态**：`scripts/feishu-stop-notify.py` 不再只限 VS Code 扩展（`CLAUDE_CODE_ENTRYPOINT=claude-vscode`），终端里运行的 Claude Code 每轮结束也会发「Claude Code 完成（终端） · 目录」（`FEISHU_BRIDGE_TASK_ID` 的桥任务照旧跳过）；`scripts/feishu-codex-notify.py` 配合 `~/.codex/config.toml` 的 `notify = ["/绝对路径/feishu-codex-notify"]` 在 Codex 终端回合完成时推送「Codex 完成（终端） · 目录」。
+- **终端完成通知也可引用续聊**：Hook 会把 `session_id` + `cwd` 一起发给桥；通知卡片记录为可引用上下文。在任意群**引用这张通知卡片**发文字 → 按该终端会话的工作区、Agent 和 `session_id` 续接执行（Claude `--resume` / Codex `exec resume`），回复卡片发在当前聊天并镜像所有群；引用后 `/status` 查看上下文，`/new` 清除记住的会话。终端会话不是桥托管任务，不能 `/stop`、`/retry`、`/log`（会提示原因）。
+- **`/ws` 新增虚拟工作区 `terminal-cli`**：`/ws` 列表、快捷切换面板里会多一个 `terminal-cli` 工作区，专门处理终端 / 非 VS Code 的 CLI 任务：选中后发的任务在主窗口**以本机终端 CLI 方式**在终端目录执行（不路由到任何 VS Code 窗口/工作区），结果卡片工作区名显示 `terminal-cli`。
+  - 目录优先级：设置 `feishuBridge.terminalWorkspace`（支持 `~`）→ 最近一次终端 Claude/Codex Hook 上报的 `cwd`（`data/terminal-workspace.json`，会随最新终端会话自动更新）→ 主目录。
+  - 聊天里绑定 `terminal-cli` 用稳定键 `@terminal-cli` 持久化，所以终端目录更新后同一个群的任务会自动跟随最新目录。
+  - 引用终端完成通知的续聊任务也会命中 `terminal-cli`（当目录匹配时），无需先手动切工作区；通知只推给当前 `/ws` 绑定到该目录（或 `terminal-cli`）的群。
+
+**全量群通知 + 引用任务控制（v0.14.0；群通知范围已由 v0.16.0 改为按群 `/ws` 工作区隔离）**
+
+- `/notify on` 开启群通知（v0.16.0 起每个群只接收该群 `/ws` 当前工作区的所有 Agent / 所有任务状态更新，其他工作区需在群里 `/ws` 切换；详见 v0.16.0 节）。
+- **引用（回复）任意任务卡片或任务消息**再发文字：不用切换聊天、工作区或 Agent，按被引用任务的**工作区 + Agent + 会话上下文**继续执行，并把新卡片发回**该任务对应的聊天**（其他通知群同时收到镜像卡片）；群聊里引用任务消息不需要 @ 机器人。
+- 引用任务消息后发控制命令只作用于该任务：`/stop`（停止，不写任务号）、`/retry`（重跑）、`/log`（日志）、`/status`（任务卡片）、`/new`（清除该任务上下文的会话记忆）；也支持直接说「停止」「重试」「日志」「状态」「新会话」或语音。
+- 群里的 `/ws`、`/agent` 仍按群/话题独立保存（`data/chat-prefs.json`），但不再影响通知范围；引用任务时忽略当前群的设置，直接用被引用任务的上下文。
+
 **快捷切换（v0.10.0）**
 
 - 飞书里发 **`/panel`**（或 `/ws`、`/agent` 不带参数）→ 弹出「🎛 快捷切换」卡片：Agent 一行按钮（✅ 标当前）、工作区按钮、`接入会话` / `新会话` 按钮。点一下即切换，卡片原地刷新，来回切都只要一次点击。
 - 更省事：直接发 **`claude` / `codex` / `custom`** 或 **工作区名**（如 `demo-app`、`sample-studio`，忽略空格/下划线/大小写，支持唯一前缀）即可切换，不用打斜杠命令；直接打「切到 codex」「切换到 sample studio 工作区」也行。
 - 多窗口切换主窗口也变成**一键**：点另一个窗口的状态栏就会接管飞书连接（v0.13.0 起两个窗口都显示「已连接」，刚重载的窗口也会自动接管空闲的连接）。
 
-**群通知按工作区过滤 + 工作区/Agent 绑定持久化（v0.12.0）**
+**工作区/Agent 绑定持久化（v0.12.0）**
 
-- `/ws` 切换的工作区、`/agent` 切换的 Agent 现在写入 `data/chat-prefs.json`，重载 VS Code / 主窗口切换后仍然记得（之前只在内存里，重载就回落到默认 sample-studio）。
-- 群通知按该群 `/ws` 选择的工作区过滤：绑定了 `demo-app` 的群只收 `demo-app` 的任务通知 / Claude Code 完成提醒 / VS Code 任务通知，不再收到 `sample-studio` 的消息；没绑定工作区的群收所有工作区（`/notify on` 确认卡片与 `/notify` 列表会显示绑定状态）。
-- CLI `notify`、Claude Code Stop hook、VS Code 任务通知都会带上工作区路径用于过滤；`/ws` 切换时如果本群已开启通知会提示“之后只推送 X 工作区的消息”。
+- `/ws` 切换的工作区、`/agent` 切换的 Agent 写入 `data/chat-prefs.json`，重载 VS Code / 主窗口切换后仍然记得（之前只在内存里，重载就回落到默认工作区）。
+- 每个聊天/话题的 `/ws`、`/agent` 只影响该聊天里新发的任务；群通知范围已由 v0.14.0 改为全量通知所有工作区 / Agent。
 
 **通知去重（v0.11.1）**
 
@@ -89,7 +144,8 @@
 - VS Code 自带任务（`tasks.json` / 终端任务）失败时自动推送飞书（可设为全部通知或关闭）。
 - VS Code 里 Claude Code 扩展聊天每轮结束时，通过 `Stop` Hook（`~/.claude/hooks/feishu-stop-notify.py`，只对 `CLAUDE_CODE_ENTRYPOINT=claude-vscode` 生效，飞书桥自己的任务会跳过）把「Claude Code 完成 · 工作区」+ 本轮回复摘要推到飞书。
 - 命令行 `feishu-bridge notify "<标题>" "<正文>"`：任何脚本、Agent Hook 都能向飞书推送状态提醒。
-- 群聊通知：在群里发 `/notify on`，之后 VS Code 命令 / CLI 发起的任务卡片（含运行进度、结果）和所有 notify 提醒会**同时**推送到默认私聊和这些群；`/notify off` 关闭，`/notify` 查看目标列表。也可以在设置 `feishuBridge.notifyChatIds` 里直接填 chat_id（`oc_...`）。
+- 群聊通知：在群里发 `/notify on`，该群会收到**其当前 `/ws` 工作区**里所有 Agent / 任务的状态更新卡片和 notify 提醒；有群通知目标时不再私聊副本。`/notify off` 关闭，`/notify` 查看目标列表（含每个群绑定的工作区）。也可以在设置 `feishuBridge.notifyChatIds` 里直接填 chat_id（`oc_...`）。
+- 引用任务卡片 / 任务消息发文字：按该任务的工作区、Agent、会话继续，结果发回对应聊天；引用后 `/stop` `/retry` `/log` `/status` `/new` 控制该任务。
 
 ## 架构
 
@@ -160,6 +216,7 @@
 | `/stop [任务号]` | 停止指定任务；不写任务号则停止全部 |
 | `/retry <任务号>` | 重新执行任务 |
 | `/session` | 查看当前工作区 + Agent 记住的会话 id |
+| 引用任务卡片/消息 + 任意文字 / `/stop` `/retry` `/log` `/status` `/new` | 不用切换聊天和 Agent，直接按该任务的工作区、Agent、会话续聊或控制它 |
 | `/adopt` / `/adopt <序号\|会话ID>` | 接入本机已有的 Claude **或 Codex** 会话（取决于当前 Agent：`/agent claude` 列 Claude 会话，`/agent codex` 列 Codex 会话），之后在飞书续聊 |
 | `/notify` / `/notify on` / `/notify off` | 查看通知目标；把当前群加入/移出「VS Code 与命令行任务进度通知」 |
 | `/new` | 清除当前工作区记住的会话历史，下个任务开启新会话 |
@@ -197,6 +254,20 @@ feishu-bridge simulate "/status"           # 仅 mock 模式
 feishu-bridge setup                    # 默认 profile：飞书官方确认页 → 自动写入 ~/.feishu-vscode-bridge/credentials.json
 feishu-bridge --profile studio setup   # 独立的第二个机器人（独立配置目录）
 ```CLI 通过 `~/.feishu-vscode-bridge/runtime.json` 里的随机 token 访问 `127.0.0.1:17766` 的本地 API（仅监听本机回环地址）。
+
+### 终端 Claude Code / Codex CLI 完成提醒与引用续聊
+
+1. Claude Code（VS Code 扩展与终端会话通用）：把 `scripts/feishu-stop-notify.py` 装到 `~/.claude/hooks/` 并配置为 `Stop` hook：
+   ```json
+   { "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "/home/<you>/.claude/hooks/feishu-stop-notify.py" }] }] } }
+   ```
+2. Codex CLI：把 `scripts/feishu-codex-notify.py` 链接/复制为 `~/.local/bin/feishu-codex-notify`，然后在 `~/.codex/config.toml` **顶层（第一个 `[table]` 之前）**加：
+   ```toml
+   notify = ["/home/<you>/.local/bin/feishu-codex-notify"]
+   ```
+3. 终端会话结束时通知卡片会推到所有 `/notify on` 的群；**引用这张卡片发文字**即可按原 `session_id` 继续该会话（由桥拉起 `claude --resume` / `codex exec resume`，成为带完整进度与可控制卡片的新任务）；引用 `/status` 查看上下文。
+
+> 设置 `feishuBridge.terminalWorkspace` 可以固定 `terminal-cli` 虚拟工作区的目录；留空则自动跟随最近一次终端 Hook 的 cwd。
 
 ### 在 Claude Code Hook 里推送完成提醒
 
@@ -256,6 +327,9 @@ feishu-bridge --profile studio setup   # 独立的第二个机器人（独立配
 | `notifyVsCodeTaskEvents` | `failures` | VS Code 自带任务：`off` / `failures` / `all` |
 | `keepSessionHistory` | `true` | 按「飞书会话 + 工作区 + Agent」记住 Claude/Codex 会话 id，后续任务自动 `--resume` 续接上下文 |
 | `transcribeVoice` | `true` | 飞书语音消息本地 faster-whisper 转写后当文字处理 |
+| `notifyFinishMinSeconds` | `10` | 运行超过该秒数的任务在完成/失败时补发顶层完成提醒（`0` = 全部结束任务都提醒） |
+| `deliverQuotedToVsCodeChat` | `true` | 引用 VS Code Claude 完成通知卡时投递到 VS Code Claude 聊天界面（失败自动回退后台任务；仅支持 VS Code Claude） |
+| `terminalWorkspace` | `""` | `terminal-cli` 虚拟工作区目录（留空 = 最近终端 Hook 的 cwd → 主目录） |
 
 App Secret 保存在 VS Code **SecretStorage**（`Agent 飞书桥: 配置飞书应用` 写入），不落在 settings.json 里。
 

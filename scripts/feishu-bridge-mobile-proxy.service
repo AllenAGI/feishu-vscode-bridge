@@ -1,0 +1,13 @@
+[Unit]
+Description=Feishu Bridge mobile LAN reverse proxy for local web services
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workspace/feishu-vscode-bridge
+ExecStart=%h/.local/nodejs/current/bin/node %h/workspace/feishu-vscode-bridge/scripts/mobile-lan-proxy.mjs
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

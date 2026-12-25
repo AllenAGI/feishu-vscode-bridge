@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { parseClaudeLine, parseCodexLine } from '../src/core/agentParsers.ts';
+import { parseAntigravityLine, parseClaudeLine, parseCodexLine } from '../src/core/agentParsers.ts';
 import { sanitizeFeishuMarkdown } from '../src/core/cards.ts';
 import { Bridge } from '../src/core/bridge.ts';
 import { MockTransport } from '../src/core/mockTransport.ts';
@@ -20,10 +21,34 @@ import {
 import { listWindows } from '../src/core/registry.ts';
 import { execOnWindow } from '../src/core/remoteExec.ts';
 import { TaskManager } from '../src/core/taskManager.ts';
-import { DEFAULT_SETTINGS, type BridgeSettings, type Task } from '../src/core/types.ts';
+import { DEFAULT_SETTINGS, type BridgeSettings, type QuotedDeliveryRequest, type QuotedDeliveryResult, type Task } from '../src/core/types.ts';
 import { rewriteLoopbackUrls } from '../src/core/mobileLinks.ts';
 import { normalizeVoiceCommand, resolveVoiceRuntime } from '../src/core/voice.ts';
 import { WindowAgent } from '../src/core/windowAgent.ts';
+import {
+  buildClaudePeerFrames,
+  buildClaudePeerMessageContent,
+  buildResumeCommand,
+  claudeCrossSessionInboundStatus,
+  deliverClaudePeerMessage,
+  findClaudePeerToken,
+  findClaudeSessionPid,
+  findClaudeSessionRecord,
+  listClaudeSessionRecords,
+  matchTerminalIndex,
+  normalizeTerminalPrompt,
+  queueCodexSessionMessage,
+  quoteShellArg,
+  readProcessParents,
+} from '../src/core/terminalDelivery.ts';
+import { buildClaudePanelInputLine, pickClaudePanelChild } from '../src/core/panelDelivery.ts';
+import {
+  catchUpMissedMessages,
+  isRetryableApiError,
+  messageListItemToEvent,
+  newMessageUuid,
+  runWithRetry,
+} from '../src/core/feishuTransport.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fakeAgent = path.join(here, 'fake-agent.mjs');
@@ -301,11 +326,7 @@ async function startBridge(
   extra: {
     transcribeAudio?: (audio: Buffer) => Promise<string>;
     extraWorkspaces?: Array<{ name: string; path: string; virtual?: boolean }>;
-    deliverClaudeChat?: (request: {
-      workspace: string;
-      sessionId: string;
-      prompt: string;
-    }) => Promise<{ ok: boolean; error?: string }>;
+    deliverClaudeChat?: (request: QuotedDeliveryRequest) => Promise<QuotedDeliveryResult>;
   } = {},
 ) {
   const home = tempDir('fb-home-');
@@ -1587,13 +1608,13 @@ test('bridge: terminal-cli virtual workspace selection persists by key and follo
 });
 
 test('bridge: quoted VS Code Claude notification is delivered into the VS Code chat UI', async () => {
-  const calls: Array<{ workspace: string; sessionId: string; prompt: string }> = [];
+  const calls: QuotedDeliveryRequest[] = [];
   const { bridge, mock, ws } = await startBridge(
     {},
     {
       deliverClaudeChat: async (request) => {
         calls.push(request);
-        return { ok: true };
+        return { ok: true, mode: 'panel-input' };
       },
     },
   );
@@ -1616,8 +1637,20 @@ test('bridge: quoted VS Code Claude notification is delivered into the VS Code c
     5000,
     'VS Code delivery ack',
   );
+  assert.ok(
+    mock.records
+      .slice(before)
+      .some((r) => r.kind === 'reply' && cardText(r.card).includes('VS Code Claude 聊天界面')),
+    'ack mentions the VS Code Claude chat UI (not a terminal)',
+  );
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0], { workspace: ws, sessionId: 'sess-vscode-123', prompt: '帮我看下这个报错' });
+  assert.deepEqual(calls[0], {
+    workspace: ws,
+    sessionId: 'sess-vscode-123',
+    prompt: '帮我看下这个报错',
+    agent: 'claude',
+    source: 'vscode',
+  });
   assert.equal(bridge.tasks.tasks.length, 0, 'delivered message must not create a headless task');
   await bridge.dispose();
 });
@@ -1649,6 +1682,133 @@ test('bridge: VS Code delivery failure falls back to a headless quoted follow-up
     () => bridge.tasks.tasks.some((t) => t.prompt === '继续排查' && t.status === 'succeeded'),
     10000,
     'fallback headless task done',
+  );
+  await bridge.dispose();
+});
+
+test('bridge: quoted terminal Claude card is delivered into the running terminal session', async () => {
+  const calls: QuotedDeliveryRequest[] = [];
+  const { bridge, mock, ws } = await startBridge(
+    {},
+    {
+      deliverClaudeChat: async (request) => {
+        calls.push(request);
+        return { ok: true, mode: 'terminal-input' };
+      },
+    },
+  );
+  const sent = await bridge.notify({
+    title: 'Claude Code 完成（终端） · demo',
+    body: 'ok',
+    workspace: ws,
+    sessionId: 'sess-terminal-claude',
+    agent: 'claude',
+    source: 'terminal',
+  });
+  assert.ok(sent.messageId);
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('看下刚那个报错'), quotedMessageId: sent.messageId });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('已投递到终端会话')),
+    5000,
+    'terminal Claude delivery ack',
+  );
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], {
+    workspace: ws,
+    sessionId: 'sess-terminal-claude',
+    prompt: '看下刚那个报错',
+    agent: 'claude',
+    source: 'terminal',
+  });
+  assert.ok(
+    mock.records
+      .slice(before)
+      .some((r) => r.kind === 'reply' && cardText(r.card).includes('正在运行的终端 Claude Code 会话')),
+    'ack mentions direct terminal input',
+  );
+  assert.equal(bridge.tasks.tasks.length, 0, 'delivered message must not create a headless task');
+  await bridge.dispose();
+});
+
+test('bridge: quoted terminal Codex card opens a resumed Codex terminal', async () => {
+  const calls: QuotedDeliveryRequest[] = [];
+  const { bridge, mock, ws } = await startBridge(
+    {},
+    {
+      deliverClaudeChat: async (request) => {
+        calls.push(request);
+        return { ok: true, mode: 'terminal-opened' };
+      },
+    },
+  );
+  const sent = await bridge.notify({
+    title: 'Codex 完成（终端） · demo',
+    body: 'ok',
+    workspace: ws,
+    sessionId: 'thread-codex-123',
+    agent: 'codex',
+    source: 'terminal',
+  });
+  assert.ok(sent.messageId);
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('继续这个线程'), quotedMessageId: sent.messageId });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('已投递到终端会话')),
+    5000,
+    'terminal Codex delivery ack',
+  );
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], {
+    workspace: ws,
+    sessionId: 'thread-codex-123',
+    prompt: '继续这个线程',
+    agent: 'codex',
+    source: 'terminal',
+  });
+  assert.ok(
+    mock.records
+      .slice(before)
+      .some((r) => r.kind === 'reply' && cardText(r.card).includes('恢复 Codex 会话')),
+    'ack mentions resumed Codex session',
+  );
+  assert.equal(bridge.tasks.tasks.length, 0);
+  await bridge.dispose();
+});
+
+test('bridge: terminal delivery failure falls back to a headless quoted follow-up task', async () => {
+  const { bridge, mock, ws } = await startBridge(
+    {},
+    { deliverClaudeChat: async () => ({ ok: false, error: '找不到对应终端' }) },
+  );
+  const sent = await bridge.notify({
+    title: 'Claude Code 完成（终端） · demo',
+    body: 'ok',
+    workspace: ws,
+    sessionId: 'sess-terminal-fail',
+    agent: 'claude',
+    source: 'terminal',
+  });
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('继续排查'), quotedMessageId: sent.messageId });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('终端会话投递失败，改走后台任务')),
+    5000,
+    'terminal delivery failure note',
+  );
+  await waitFor(
+    () => bridge.tasks.tasks.some((t) => t.prompt === '继续排查' && t.status === 'succeeded'),
+    10000,
+    'terminal fallback headless task done',
   );
   await bridge.dispose();
 });
@@ -1753,10 +1913,12 @@ test('bridge: quoting a terminal/chat completion card continues its session in t
 test('terminal hook scripts: Claude terminal/vscode payloads, bridge-task skip, and Codex notify', () => {
   const claudeHook = path.join(here, '..', 'scripts', 'feishu-stop-notify.py');
   const codexHook = path.join(here, '..', 'scripts', 'feishu-codex-notify.py');
+  const baseEnv: NodeJS.ProcessEnv = { ...process.env, FEISHU_HOOK_DRY_RUN: '1' };
+  delete baseEnv.FEISHU_BRIDGE_TASK_ID;
   const run = (script: string, args: string[], input: string | undefined, env: Record<string, string>) =>
     execFileSync('python3', [script, ...args], {
       input,
-      env: { ...process.env, FEISHU_HOOK_DRY_RUN: '1', ...env },
+      env: { ...baseEnv, ...env },
       encoding: 'utf8',
     });
   const projectDir = tempDir('fb-hook-');
@@ -1996,4 +2158,785 @@ test('bridge: long-running tasks send a fresh completion alert (card patch itsel
     'short task should not send a completion alert below the threshold',
   );
   await bridge.dispose();
+});
+
+
+test('terminalDelivery: session registry lookup, terminal process matching, and resume commands', () => {
+  const dir = tempDir('fb-term-sessions-');
+  const now = Date.now();
+  fs.writeFileSync(
+    path.join(dir, `${process.pid}.json`),
+    JSON.stringify({ pid: process.pid, sessionId: 'sess-live', cwd: '/tmp/demo', kind: 'interactive', status: 'idle' }),
+  );
+  fs.writeFileSync(
+    path.join(dir, '999999.json'),
+    JSON.stringify({ pid: 999999, sessionId: 'sess-dead', cwd: '/tmp/demo', kind: 'interactive', status: 'idle' }),
+  );
+  fs.writeFileSync(
+    path.join(dir, '999998.json'),
+    JSON.stringify({ pid: 999998, sessionId: 'sess-other-cwd', cwd: '/tmp/other', kind: 'interactive', status: 'idle' }),
+  );
+  assert.equal(findClaudeSessionPid('sess-live', '/tmp/demo', { sessionsDir: dir }), process.pid);
+  assert.equal(findClaudeSessionPid('sess-live', '/tmp/other', { sessionsDir: dir }), undefined);
+  assert.equal(findClaudeSessionPid('sess-dead', '/tmp/demo', { sessionsDir: dir }), undefined);
+  const rec = findClaudeSessionRecord('sess-live', '/tmp/demo', { sessionsDir: dir });
+  assert.equal(rec?.status, 'idle');
+  assert.equal(rec?.cwd, '/tmp/demo');
+
+  // Synthetic /proc tree: shell 100 -> bash 110 -> claude 120; another terminal shell 200 -> node 210.
+  const procRoot = tempDir('fb-proc-');
+  for (const [pid, ppid] of [
+    [100, 1],
+    [110, 100],
+    [120, 110],
+    [200, 1],
+    [210, 200],
+  ]) {
+    fs.mkdirSync(path.join(procRoot, String(pid)), { recursive: true });
+    fs.writeFileSync(path.join(procRoot, String(pid), 'stat'), `${pid} (claude) S ${ppid} 0 0
+`);
+  }
+  const parents = readProcessParents(procRoot);
+  assert.equal(matchTerminalIndex([200, 100], 120, parents), 1);
+  assert.equal(matchTerminalIndex([undefined, 200], 120, parents), -1);
+  assert.equal(matchTerminalIndex([], 120, parents), -1);
+
+  assert.equal(normalizeTerminalPrompt('第一行\n第二行\r\n'), '第一行 第二行');
+  assert.equal(quoteShellArg("it's", 'posix'), "'it'\\''s'");
+  assert.equal(quoteShellArg("it's", 'powershell'), "'it''s'");
+  assert.equal(
+    buildResumeCommand('claude', 'sess-1', '帮我看下\n报错', '/bin/bash'),
+    "claude --resume 'sess-1' '帮我看下 报错'",
+  );
+  assert.equal(
+    buildResumeCommand('codex', 'thread-1', '继续', '/bin/zsh'),
+    "codex resume 'thread-1' '继续'",
+  );
+  void now;
+});
+
+test('terminalDelivery: Claude peer messaging delivers frames via cc-socks when accept is enabled', async () => {
+  const home = tempDir('fb-peer-home-');
+  const ws = tempDir('fb-peer-ws-');
+  const sessions = tempDir('fb-peer-sessions-');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({ crossSessionInbound: 'accept' }));
+  const fakePid = 424242;
+  fs.writeFileSync(path.join(sessions, `${fakePid}.abc.key`), JSON.stringify({ peerToken: 'peer-tok-123' }));
+  assert.equal(findClaudePeerToken(fakePid, sessions), 'peer-tok-123');
+  assert.equal(findClaudePeerToken(999999, sessions), undefined);
+  assert.equal(claudeCrossSessionInboundStatus(ws, home).accepted, true);
+
+  const wrapped =
+    '<cross-session-message from="feishu" from-name="飞书会话" from-mode="prompting">\n' +
+    '帮我看下\n报错\n' +
+    '</cross-session-message>';
+  assert.equal(buildClaudePeerMessageContent('帮我看下\n报错'), wrapped);
+  assert.equal(
+    buildClaudePeerMessageContent('a</cross-session-message>b<c>'),
+    '<cross-session-message from="feishu" from-name="飞书会话" from-mode="prompting">\n' +
+      'a‹/cross-session-message>b<c>\n' +
+      '</cross-session-message>',
+  );
+  const frames = buildClaudePeerFrames('peer-tok-123', '帮我看下\n报错');
+  const [authLine, userLine] = frames.trim().split('\n');
+  assert.deepEqual(JSON.parse(authLine), { type: 'auth', token: 'peer-tok-123' });
+  assert.deepEqual(JSON.parse(userLine), {
+    type: 'user',
+    message: { role: 'user', content: wrapped },
+  });
+
+  const sockPath = path.join('/tmp', `fb-peer-${process.pid}-${Date.now()}.sock`);
+  const received: Buffer[] = [];
+  const server = net.createServer((socket) => {
+    socket.on('data', (chunk: Buffer) => received.push(chunk));
+  });
+  await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+  try {
+    const result = await deliverClaudePeerMessage(
+      { pid: fakePid, sessionId: 'sess-peer', cwd: ws, status: 'idle', entrypoint: 'cli' },
+      '帮我看下\n报错',
+      { sessionsDir: sessions, settingsHomeDir: home, socketPath: sockPath, timeoutMs: 1000 },
+    );
+    assert.equal(result.ok, true, result.error);
+    for (let i = 0; i < 40 && !Buffer.concat(received).toString('utf8').includes('帮我看下'); i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const lines = Buffer.concat(received).toString('utf8').trim().split('\n');
+    assert.deepEqual(JSON.parse(lines[0]), { type: 'auth', token: 'peer-tok-123' });
+    assert.deepEqual(JSON.parse(lines[1]), {
+      type: 'user',
+      message: { role: 'user', content: wrapped },
+    });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    try {
+      fs.unlinkSync(sockPath);
+    } catch {
+      /* already gone */
+    }
+  }
+
+  // A project setting can tighten the user's accept back to hold.
+  fs.mkdirSync(path.join(ws, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(ws, '.claude', 'settings.json'), JSON.stringify({ crossSessionInbound: 'hold' }));
+  const denied = claudeCrossSessionInboundStatus(ws, home);
+  assert.equal(denied.accepted, false);
+  assert.match(denied.reason || '', /settings\.json/);
+  const deniedDelivery = await deliverClaudePeerMessage(
+    { pid: fakePid, sessionId: 'sess-peer', cwd: ws, status: 'idle', entrypoint: 'cli' },
+    '不应发出',
+    { sessionsDir: sessions, settingsHomeDir: home, socketPath: sockPath, timeoutMs: 200 },
+  );
+  assert.equal(deniedDelivery.ok, false);
+  assert.match(deniedDelivery.error || '', /crossSessionInbound/);
+
+  const noAcceptHome = tempDir('fb-peer-home2-');
+  assert.equal(claudeCrossSessionInboundStatus(tempDir('fb-peer-ws2-'), noAcceptHome).accepted, false);
+});
+
+test('terminalDelivery: Codex queue sends the prompt to an existing terminal thread', async () => {
+  const binDir = tempDir('fb-codex-bin-');
+  const log = path.join(binDir, 'args.bin');
+  const okBin = path.join(binDir, 'codex-ok');
+  fs.writeFileSync(
+    okBin,
+    `#!/bin/sh\n: > ${JSON.stringify(log)}\nfor a in "$@"; do printf '%s\\0' "$a" >> ${JSON.stringify(log)}; done\nexit 0\n`,
+    'utf8',
+  );
+  fs.chmodSync(okBin, 0o755);
+  const ok = await queueCodexSessionMessage('thread-123', '继续\n排查', { codexBin: okBin, cwd: binDir });
+  assert.equal(ok.ok, true, ok.error);
+  assert.deepEqual(fs.readFileSync(log, 'utf8').split('\0').filter(Boolean), [
+    'queue',
+    '--thread',
+    'thread-123',
+    '--message',
+    '继续\n排查',
+  ]);
+
+  const badBin = path.join(binDir, 'codex-bad');
+  fs.writeFileSync(badBin, "#!/bin/sh\necho 'Error: thread not found' >&2\nexit 1\n", 'utf8');
+  fs.chmodSync(badBin, 0o755);
+  const failed = await queueCodexSessionMessage('thread-404', '继续', { codexBin: badBin, cwd: binDir });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error || '', /thread not found/);
+  const missing = await queueCodexSessionMessage('', '继续', { codexBin: okBin });
+  assert.equal(missing.ok, false);
+});
+
+test('panelDelivery: builds Claude stream-json user frame and picks only the VS Code chat child', () => {
+  const line = buildClaudePanelInputLine('帮我看下右侧聊天');
+  assert.ok(line.endsWith('\n'));
+  assert.deepEqual(JSON.parse(line), {
+    type: 'user',
+    session_id: '',
+    message: { role: 'user', content: [{ type: 'text', text: '帮我看下右侧聊天' }] },
+    parent_tool_use_id: null,
+  });
+
+  const records = [
+    { pid: 545267, sessionId: 'sess-panel', cwd: '/tmp/demo', kind: 'interactive', status: 'busy', entrypoint: 'cli' },
+    { pid: 544080, sessionId: 'sess-panel', cwd: '/tmp/demo', kind: 'interactive', status: 'idle', entrypoint: 'claude-vscode' },
+  ];
+  const writes: string[] = [];
+  const panelChild = {
+    pid: 544080,
+    stdin: { write: (text: string) => (writes.push(text), true), destroyed: false, writableEnded: false },
+  };
+  const cliChild = {
+    pid: 545267,
+    stdin: { write: () => true, destroyed: false, writableEnded: false },
+  };
+  const picked = pickClaudePanelChild([cliChild, panelChild], records);
+  assert.equal(picked, panelChild, 'picks the claude-vscode child, not the terminal cli child');
+  assert.equal(pickClaudePanelChild([cliChild], records), undefined, 'terminal-only handles are not injected');
+  assert.equal(
+    pickClaudePanelChild([{ pid: 544080, stdin: { write: () => true, destroyed: true, writableEnded: false } }], records),
+    undefined,
+    'closed stdin is not injected',
+  );
+  assert.equal(pickClaudePanelChild([panelChild], [{ ...records[1], entrypoint: undefined }]), panelChild);
+
+  // The session registry can contain both the extension process and a terminal CLI
+  // process for the same session; list all of them (newest first) with entrypoint.
+  const dir = tempDir('fb-panel-sessions-');
+  for (const [pid, entrypoint] of [
+    [process.pid, 'claude-vscode'],
+    [process.ppid, 'cli'],
+  ] as const) {
+    fs.writeFileSync(
+      path.join(dir, `${pid}.json`),
+      JSON.stringify({ pid, sessionId: 'sess-panel', cwd: '/tmp/demo', kind: 'interactive', status: 'idle', entrypoint }),
+    );
+  }
+  const listed = listClaudeSessionRecords('sess-panel', '/tmp/demo', { sessionsDir: dir });
+  assert.equal(listed.length, 2);
+  assert.deepEqual(new Set(listed.map((r) => r.entrypoint)), new Set(['claude-vscode', 'cli']));
+  assert.equal(writes.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Feishu transport reliability: retries, idempotency uuid, missed-message catch-up
+
+test('feishu transport: retry classification, idempotent retries and uuid', async () => {
+  const httpError = (status: number, message = `Request failed with status code ${status}`) =>
+    Object.assign(new Error(message), { response: { status } });
+
+  assert.equal(isRetryableApiError(httpError(503)), true);
+  assert.equal(isRetryableApiError(httpError(429)), true);
+  assert.equal(isRetryableApiError(httpError(400)), false);
+  assert.equal(isRetryableApiError(Object.assign(new Error('timeout of 12000ms exceeded'), { code: 'ECONNABORTED' })), true);
+  assert.equal(isRetryableApiError(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })), true);
+  assert.equal(isRetryableApiError(new Error('发送消息失败（code 99991400）：frequency limited')), true);
+  assert.equal(isRetryableApiError(new Error('发送消息失败（code 230001）：invalid receive_id')), false);
+  assert.equal(isRetryableApiError(new Error('something else')), false);
+
+  let attempts = 0;
+  const logs: string[] = [];
+  const result = await runWithRetry(
+    '测试发送',
+    async () => {
+      attempts += 1;
+      if (attempts < 3) throw httpError(502);
+      return 'ok';
+    },
+    { delaysMs: [5, 10], log: (line) => logs.push(line) },
+  );
+  assert.equal(result, 'ok');
+  assert.equal(attempts, 3);
+  assert.equal(logs.length, 2);
+  assert.match(logs[0], /重试（2\/3）/);
+
+  let permanentAttempts = 0;
+  await assert.rejects(
+    runWithRetry(
+      '测试发送',
+      async () => {
+        permanentAttempts += 1;
+        throw httpError(400, 'bad request');
+      },
+      { delaysMs: [5, 10] },
+    ),
+    /bad request/,
+  );
+  assert.equal(permanentAttempts, 1, 'non-retryable errors are not retried');
+
+  assert.match(newMessageUuid(), /^[0-9a-f]{32}$/);
+});
+
+test('feishu transport: catch-up parses message list items and skips bot/unsupported messages', () => {
+  const item = (over: Record<string, unknown> = {}) => ({
+    message_id: 'om_1',
+    chat_id: 'oc_chat',
+    msg_type: 'text',
+    create_time: '1767000000000',
+    body: { content: JSON.stringify({ text: 'hi' }) },
+    sender: { id: 'ou_user', id_type: 'open_id', sender_type: 'user' },
+    ...over,
+  });
+  const realItem = item();
+  const event = messageListItemToEvent(realItem, 'group');
+  assert.ok(event);
+  assert.equal(event.message.message_type, 'text');
+  assert.equal(event.message.chat_type, 'group');
+  assert.equal(event.message.message_id, 'om_1');
+  assert.equal(event.sender.sender_id.open_id, 'ou_user');
+
+  const p2pAudio = messageListItemToEvent(
+    { ...realItem, msg_type: 'audio', body: { content: JSON.stringify({ file_key: 'fk_1', duration: 800 }) } },
+    'p2p',
+  );
+  assert.equal(p2pAudio.message.chat_type, 'p2p');
+  assert.equal(p2pAudio.message.message_type, 'audio');
+
+  assert.equal(messageListItemToEvent({ ...realItem, sender: { id: 'cli_bot', sender_type: 'app' } }, 'group'), null);
+  assert.equal(messageListItemToEvent({ ...realItem, deleted: true }, 'group'), null);
+  assert.equal(
+    messageListItemToEvent({ ...realItem, sender: { id: 'u_1', id_type: 'user_id', sender_type: 'user' } }, 'group'),
+    null,
+  );
+  assert.equal(messageListItemToEvent({ ...realItem, msg_type: 'image' }, 'group'), null);
+});
+
+test('feishu transport: catch-up replays missed user messages from groups and known p2p chats', async () => {
+  const base = 1_767_000_000_000;
+  const chatGetCalls: string[] = [];
+  const user = { id: 'ou_user', id_type: 'open_id', sender_type: 'user' };
+  const textItem = (id: string, chatId: string, created: number, text: string, over: Record<string, unknown> = {}) => ({
+    message_id: id,
+    chat_id: chatId,
+    msg_type: 'text',
+    create_time: String(created),
+    body: { content: JSON.stringify({ text }) },
+    sender: user,
+    ...over,
+  });
+  const im = {
+    chat: {
+      list: async () => ({
+        code: 0,
+        data: {
+          items: [
+            { chat_id: 'oc_group', chat_mode: 'group' },
+            { chat_id: 'oc_quiet', chat_mode: 'group' },
+          ],
+          has_more: false,
+        },
+      }),
+      get: async ({ path: { chat_id } }: any) => {
+        chatGetCalls.push(chat_id);
+        if (chat_id === 'oc_missing') throw new Error('chat not found');
+        return { code: 0, data: { chat_mode: chat_id === 'oc_p2p' ? 'p2p' : 'group' } };
+      },
+    },
+    message: {
+      list: async ({ params }: any) => {
+        if (params.container_id === 'oc_group') {
+          return {
+            code: 0,
+            data: {
+              has_more: false,
+              items: [
+                textItem('om_new', 'oc_group', base + 5000, 'missed group'),
+                textItem('om_deleted', 'oc_group', base + 6000, 'gone', { deleted: true }),
+                textItem('om_seen', 'oc_group', base + 7000, 'already handled'),
+              ],
+            },
+          };
+        }
+        if (params.container_id === 'oc_p2p') {
+          return {
+            code: 0,
+            data: {
+              has_more: false,
+              items: [
+                textItem('om_old', 'oc_p2p', base - 3_600_000, 'too old'),
+                {
+                  message_id: 'om_p2p',
+                  chat_id: 'oc_p2p',
+                  msg_type: 'audio',
+                  create_time: String(base + 4000),
+                  body: { content: JSON.stringify({ file_key: 'fk_1', duration: 1200 }) },
+                  sender: user,
+                },
+              ],
+            },
+          };
+        }
+        return { code: 0, data: { has_more: false, items: [] } };
+      },
+    },
+  };
+  const events: any[] = [];
+  const stats = await catchUpMissedMessages({
+    im,
+    sinceMs: base,
+    nowMs: base + 10_000,
+    knownChatIds: ['oc_p2p', 'oc_group', 'oc_missing'],
+    ignoreMessageIds: new Set(['om_seen']),
+    onEvent: (data) => {
+      events.push(data);
+    },
+  });
+  assert.equal(stats.delivered, 2);
+  assert.equal(stats.chats, 3, 'group + quiet group + p2p (missing chat skipped)');
+  assert.equal(stats.skipped, 1, 'deleted message skipped');
+  assert.equal(stats.failed, true, 'missing chat failure is reported but does not abort others');
+  assert.deepEqual(
+    events.map((e) => e.message.message_id).sort(),
+    ['om_new', 'om_p2p'],
+  );
+  const p2pEvent = events.find((e) => e.message.message_id === 'om_p2p');
+  assert.equal(p2pEvent.message.chat_type, 'p2p');
+  assert.equal(p2pEvent.message.message_type, 'audio');
+  assert.deepEqual(chatGetCalls, ['oc_p2p', 'oc_missing']);
+});
+
+// ---------------------------------------------------------------------------
+// Codex / Antigravity completion notifications + Antigravity headless tasks
+
+test('parser: antigravity stream-json events', () => {
+  const init = parseAntigravityLine(JSON.stringify({ event: 'init', conversation_id: 'conv-1', init: { cwd: '/tmp' } }));
+  assert.equal(init.kind, 'progress');
+  assert.equal(init.sessionId, 'conv-1');
+  const delta = parseAntigravityLine(JSON.stringify({
+    event: 'step_update',
+    step_update: { step_type: 'agent_response', state: 'ACTIVE', text_delta: '好' },
+  }));
+  assert.equal(delta.kind, 'progress');
+  assert.equal(delta.text, '好');
+  const result = parseAntigravityLine(JSON.stringify({
+    event: 'result',
+    result: { conversation_id: 'conv-1', status: 'SUCCESS', response: '好的\n' },
+  }));
+  assert.equal(result.kind, 'result');
+  assert.equal(result.text, '好的\n');
+  assert.equal(result.sessionId, 'conv-1');
+  const failed = parseAntigravityLine(JSON.stringify({
+    event: 'result',
+    result: { conversation_id: 'conv-1', status: 'ERROR', error: 'quota exceeded' },
+  }));
+  assert.equal(failed.kind, 'error');
+  assert.match(failed.text ?? '', /quota exceeded/);
+  assert.equal(parseAntigravityLine('').kind, 'log');
+});
+
+test('task manager: antigravity agent runs headless via agy stream-json and resumes conversation', async () => {
+  const dir = tempDir('fb-tm-agy-');
+  const binDir = tempDir('fb-agy-bin-');
+  const record = path.join(binDir, 'args.jsonl');
+  const agy = path.join(binDir, 'agy');
+  fs.writeFileSync(
+    agy,
+    `#!${process.execPath}\n` +
+      `const fs = require('fs');\n` +
+      `fs.appendFileSync(${JSON.stringify(record)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n` +
+      `const cid = (process.argv.find((a) => a === '--conversation') ? process.argv[process.argv.indexOf('--conversation') + 1] : 'conv-new');\n` +
+      `process.stdout.write(JSON.stringify({ event: 'init', conversation_id: cid }) + '\\n');\n` +
+      `process.stdout.write(JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'ACTIVE', text_delta: 'Antigravity ' } }) + '\\n');\n` +
+      `process.stdout.write(JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', text_delta: '\\n' } }) + '\\n');\n` +
+      `process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: 'Antigravity 回答完成\\n' } }) + '\\n');\n`,
+    { mode: 0o755 },
+  );
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${oldPath ?? ''}`;
+  try {
+    const { manager, events } = createManager(dir, { agent: 'antigravity' });
+    const task = manager.enqueue({ prompt: '请问好', source: 'cli', agent: 'antigravity' });
+    await waitFor(() => events.some((e) => e.kind === 'finished' && e.task.id === task.id), 8000, 'agy finished');
+    const done = manager.getTask(task.id)!;
+    assert.equal(done.status, 'succeeded', done.error);
+    assert.equal(done.result, 'Antigravity 回答完成');
+    const firstArgs = JSON.parse(fs.readFileSync(record, 'utf8').split('\n')[0]);
+    assert.ok(firstArgs.includes('--output-format'));
+    assert.ok(firstArgs.includes('stream-json'));
+    assert.ok(firstArgs.some((a: string) => a.startsWith('-p=')));
+    assert.ok(!firstArgs.includes('--conversation'));
+
+    const resumed = manager.enqueue({ prompt: '继续', source: 'cli', agent: 'antigravity', resumeSessionId: 'conv-prev-1' });
+    await waitFor(() => events.some((e) => e.kind === 'finished' && e.task.id === resumed.id), 8000, 'agy resumed');
+    const done2 = manager.getTask(resumed.id)!;
+    assert.equal(done2.status, 'succeeded', done2.error);
+    const args2 = JSON.parse(fs.readFileSync(record, 'utf8').trim().split('\n').at(-1)!);
+    const idx = args2.indexOf('--conversation');
+    assert.ok(idx >= 0);
+    assert.equal(args2[idx + 1], 'conv-prev-1');
+    assert.ok(!args2.includes('\n'));
+    await manager.dispose();
+  } finally {
+    process.env.PATH = oldPath;
+  }
+});
+
+test('bridge: vscode notifications skip terminal-cli-bound groups even when paths collide', async () => {
+  const wsAlpha = tempDir('fb-termalpha-');
+  const { bridge, mock } = await startBridge(
+    { allowGroupChats: true },
+    {
+      extraWorkspaces: [
+        { name: 'alpha', path: wsAlpha },
+        { name: 'terminal-cli', path: wsAlpha, virtual: true },
+      ],
+    },
+  );
+  const groupA = { chatId: 'oc_group_alpha', chatType: 'group', mentionedBot: true };
+  const groupT = { chatId: 'oc_group_term', chatType: 'group', mentionedBot: true };
+  await mock.injectMessage(incoming('/notify on', groupA));
+  await mock.injectMessage(incoming('/notify on', groupT));
+  await waitFor(
+    () => mock.records.filter((r) => cardText(r.card).includes('已开启本群通知')).length >= 2,
+    3000,
+    'notify on',
+  );
+  await mock.injectMessage(incoming('/ws alpha', groupA));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'groupA -> alpha');
+  await mock.injectMessage(incoming('/ws terminal-cli', groupT));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'term -> terminal-cli');
+
+  const sentTo = (from: number) =>
+    mock.records
+      .slice(from)
+      .filter((r) => r.kind === 'send' && r.target?.receiveIdType === 'chat_id')
+      .map((r) => r.target!.receiveId)
+      .sort();
+
+  const base = mock.records.length;
+  await bridge.notify({ title: 'vscode antigravity', body: 'x', workspace: wsAlpha, agent: 'antigravity', source: 'vscode' });
+  assert.deepEqual(sentTo(base), ['oc_group_alpha'], 'vscode notification only reaches the workspace group');
+
+  const base2 = mock.records.length;
+  await bridge.notify({ title: 'terminal codex', body: 'x', workspace: wsAlpha, agent: 'codex', source: 'terminal' });
+  assert.deepEqual(sentTo(base2), ['oc_group_alpha', 'oc_group_term'], 'terminal notification also reaches terminal-cli group');
+  await bridge.dispose();
+});
+
+test('notify hooks: codex and antigravity Stop scripts send workspace/session to feishu-bridge', async () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const script = path.join(here, '..', 'scripts', 'feishu-agent-notify.py');
+  const binDir = tempDir('fb-notify-bin-');
+  const calls = path.join(binDir, 'calls.jsonl');
+  const fakeCli = path.join(binDir, 'feishu-bridge');
+  fs.writeFileSync(
+    fakeCli,
+    `#!${process.execPath}\n` +
+      `require('fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n`,
+    { mode: 0o755 },
+  );
+  const envBase = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH ?? ''}`,
+    FEISHU_NOTIFY_DEDUP_FILE: path.join(binDir, 'dedup.json'),
+  };
+  delete envBase.FEISHU_HOOK_DRY_RUN;
+  delete envBase.FEISHU_BRIDGE_TASK_ID;
+
+  // Codex Stop payload
+  const codexRun = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+    const child = execFile(
+      'python3',
+      [script, '--agent', 'codex'],
+      { env: envBase },
+      (error, stdout, stderr) => resolve({ code: error ? Number((error as any).code ?? 1) : 0, stdout, stderr }),
+    );
+    child.stdin?.end(JSON.stringify({
+      hook_event_name: 'Stop',
+      cwd: '/workspace/demo-app',
+      session_id: 'codex-thread-1',
+      last_assistant_message: 'Codex 本轮结论',
+    }));
+  });
+  assert.equal(codexRun.code, 0, codexRun.stderr);
+  assert.equal(codexRun.stdout.trim(), '');
+
+  // Same Codex session/turn again within the dedup window (e.g. legacy notify + Stop hook) is skipped.
+  const codexDup = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+    const child = execFile(
+      'python3',
+      [script, '--agent', 'codex'],
+      { env: envBase },
+      (error, stdout, stderr) => resolve({ code: error ? Number((error as any).code ?? 1) : 0, stdout, stderr }),
+    );
+    child.stdin?.end(JSON.stringify({
+      hook_event_name: 'Stop',
+      cwd: '/workspace/demo-app',
+      session_id: 'codex-thread-1',
+      last_assistant_message: 'Codex 本轮结论',
+    }));
+  });
+  assert.equal(codexDup.code, 0, codexDup.stderr);
+
+  // Antigravity Stop payload (summary read from transcript)
+  const transcript = path.join(binDir, 'agy-transcript.jsonl');
+  fs.writeFileSync(
+    transcript,
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'hi' }) + '\n' +
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Antigravity 本轮结论' }) + '\n',
+  );
+  const agyRun = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+    const child = execFile(
+      'python3',
+      [script, '--agent', 'antigravity'],
+      { env: envBase },
+      (error, stdout, stderr) => resolve({ code: error ? Number((error as any).code ?? 1) : 0, stdout, stderr }),
+    );
+    child.stdin?.end(JSON.stringify({
+      hookEventName: 'Stop',
+      conversationId: 'agy-conv-1',
+      cwd: '/workspace/sample-studio',
+      transcriptPath: transcript,
+      terminationReason: 'NO_TOOL_CALL',
+      error: '',
+      fullyIdle: true,
+      continuationActive: false,
+    }));
+  });
+  assert.equal(agyRun.code, 0, agyRun.stderr);
+  assert.deepEqual(JSON.parse(agyRun.stdout.trim()), { decision: 'allow', reason: '' });
+
+  const lines = fs.readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
+  assert.equal(lines.length, 2);
+  const codexArgs = lines[0];
+  assert.equal(codexArgs[0], 'notify');
+  assert.match(codexArgs[1], /Codex 完成（终端） · demo-app/);
+  assert.ok(codexArgs.includes('--session-id'));
+  assert.equal(codexArgs[codexArgs.indexOf('--session-id') + 1], 'codex-thread-1');
+  assert.equal(codexArgs[codexArgs.indexOf('--agent') + 1], 'codex');
+  assert.equal(codexArgs[codexArgs.indexOf('--source') + 1], 'terminal');
+  assert.equal(codexArgs[codexArgs.indexOf('--workspace') + 1], '/workspace/demo-app');
+  assert.match(codexArgs[2], /Codex 本轮结论/);
+
+  const agyArgs = lines[1];
+  assert.match(agyArgs[1], /Antigravity 完成（终端） · sample-studio/);
+  assert.equal(agyArgs[agyArgs.indexOf('--agent') + 1], 'antigravity');
+  assert.equal(agyArgs[agyArgs.indexOf('--session-id') + 1], 'agy-conv-1');
+  assert.equal(agyArgs[agyArgs.indexOf('--workspace') + 1], '/workspace/sample-studio');
+  assert.match(agyArgs[2], /Antigravity 本轮结论/);
+});
+
+test('notify hooks: antigravity error payload reports failure and still allows stop', async () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const script = path.join(here, '..', 'scripts', 'feishu-agent-notify.py');
+  const result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+    const env = { ...process.env, FEISHU_HOOK_DRY_RUN: '1' };
+    delete env.FEISHU_BRIDGE_TASK_ID;
+    const child = execFile('python3', [script, '--agent', 'codex'], { env }, (error, stdout, stderr) =>
+      resolve({ code: error ? Number((error as any).code ?? 1) : 0, stdout, stderr }),
+    );
+    child.stdin?.end(JSON.stringify({
+      hook_event_name: 'Stop',
+      cwd: '/workspace/demo',
+      session_id: 's1',
+      last_assistant_message: 'ok done',
+    }));
+  });
+  assert.equal(result.code, 0, result.stderr);
+  const payload = JSON.parse(result.stdout.trim());
+  assert.equal(payload.agent, 'codex');
+  assert.equal(payload.sessionId, 's1');
+});
+
+test('notify hooks: antigravity VS Code hub sessions use source=vscode and standalone CLI uses terminal', async () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const script = path.join(here, '..', 'scripts', 'feishu-agent-notify.py');
+  const base = tempDir('fb-agy-origin-');
+  const vsDir = path.join(base, '.gemini', 'antigravity', 'brain', 'conv-a');
+  const cliDir = path.join(base, '.gemini', 'antigravity-cli', 'brain', 'conv-b');
+  fs.mkdirSync(path.join(vsDir, '.system_generated', 'logs'), { recursive: true });
+  fs.mkdirSync(path.join(cliDir, '.system_generated', 'logs'), { recursive: true });
+  const vsTranscript = path.join(vsDir, '.system_generated', 'logs', 'transcript_full.jsonl');
+  const cliTranscript = path.join(cliDir, '.system_generated', 'logs', 'transcript_full.jsonl');
+  const line = JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: '好了' }) + '\n';
+  fs.writeFileSync(vsTranscript, line);
+  fs.writeFileSync(cliTranscript, line);
+
+  const run = (transcriptPath: string) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      const env = { ...process.env, FEISHU_HOOK_DRY_RUN: '1' };
+      delete env.FEISHU_BRIDGE_TASK_ID;
+      const child = execFile('python3', [script, '--agent', 'antigravity'], { env }, (error, stdout, stderr) =>
+        resolve({ code: error ? Number((error as any).code ?? 1) : 0, stdout, stderr }),
+      );
+      child.stdin?.end(JSON.stringify({
+        hookEventName: 'Stop',
+        conversationId: 'conv-x',
+        cwd: '/workspace/sample-studio',
+        transcriptPath,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }));
+    });
+  const vs = await run(vsTranscript);
+  assert.equal(vs.code, 0, vs.stderr);
+  const vsPayload = JSON.parse(vs.stdout.trim());
+  assert.equal(vsPayload.source, 'vscode');
+  assert.equal(vsPayload.title, 'Antigravity 完成 · sample-studio');
+  assert.match(vsPayload.body, /\*\*来源\*\*：VS Code/);
+  assert.equal(vsPayload.agent, 'antigravity');
+
+  const cli = await run(cliTranscript);
+  assert.equal(cli.code, 0, cli.stderr);
+  const cliPayload = JSON.parse(cli.stdout.trim());
+  assert.equal(cliPayload.source, 'terminal');
+  assert.equal(cliPayload.title, 'Antigravity 完成（终端） · sample-studio');
+  assert.match(cliPayload.body, /终端 · Antigravity CLI/);
+});
+
+test('notify hooks: legacy Codex notify and Stop hook dedup the same session/turn', async () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const stopScript = path.join(here, '..', 'scripts', 'feishu-agent-notify.py');
+  const legacyScript = path.join(here, '..', 'scripts', 'feishu-codex-notify.py');
+  const binDir = tempDir('fb-dedup-bin-');
+  const calls = path.join(binDir, 'calls.jsonl');
+  const fakeCli = path.join(binDir, 'feishu-bridge');
+  fs.writeFileSync(
+    fakeCli,
+    `#!${process.execPath}\nrequire('fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n`,
+    { mode: 0o755 },
+  );
+  const env = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH ?? ''}`,
+    FEISHU_NOTIFY_DEDUP_FILE: path.join(binDir, 'dedup.json'),
+  };
+  delete env.FEISHU_HOOK_DRY_RUN;
+  delete env.FEISHU_BRIDGE_TASK_ID;
+  const runScript = (script: string, args: string[] = []) =>
+    new Promise<void>((resolve, reject) => {
+      const child = execFile('python3', [script, ...args], { env }, (error) => (error ? reject(error) : resolve()));
+      child.stdin?.end(JSON.stringify({
+        type: 'agent-turn-complete',
+        hook_event_name: 'Stop',
+        'thread-id': 'thread-1',
+        thread_id: 'thread-1',
+        'turn-id': 'turn-1',
+        turn_id: 'turn-1',
+        cwd: '/workspace/demo-app',
+        session_id: 'thread-1',
+        'last-assistant-message': '同一轮回复',
+        last_assistant_message: '同一轮回复',
+      }));
+    });
+  await runScript(legacyScript);
+  await runScript(stopScript, ['--agent', 'codex']);
+  const lines = fs.readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean);
+  assert.equal(lines.length, 1, 'only one notification for the same Codex turn');
+  assert.match(lines[0], /同一轮回复/);
+});
+
+test('notify hooks installer: wires Claude/Codex/Antigravity Stop hooks idempotently and preserves existing', () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const installer = path.join(here, '..', 'scripts', 'install-notify-hooks.py');
+  const home = tempDir('fb-install-hooks-');
+  fs.mkdirSync(path.join(home, '.claude', 'hooks'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', 'hooks', 'feishu-stop-notify.py'), '#!/usr/bin/env python3\n');
+  const claudeCfg = path.join(home, '.claude', 'settings.json');
+  const codexCfg = path.join(home, '.codex', 'hooks.json');
+  const agyCfg = path.join(home, '.gemini', 'config', 'hooks.json');
+  fs.writeFileSync(claudeCfg, JSON.stringify({
+    model: 'x',
+    hooks: { Stop: [{ hooks: [{ type: 'command', command: '/usr/local/bin/brain quota-guard --agent claude' }] }] },
+  }, null, 2));
+  fs.writeFileSync(codexCfg, JSON.stringify({
+    hooks: { Stop: [{ hooks: [{ type: 'command', command: 'orca-stop' }] }], UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'orca-prompt' }] }] },
+  }, null, 2));
+  fs.writeFileSync(agyCfg, JSON.stringify({
+    'agent-brain-quota-guard': { Stop: [{ type: 'command', command: '/usr/local/bin/brain quota-guard --agent antigravity' }] },
+    'other-hook': { Stop: [{ type: 'command', command: 'echo other' }] },
+  }, null, 2));
+
+  const first = execFileSync('python3', [installer, '--home', home], { encoding: 'utf8' });
+  const res1 = JSON.parse(first.trim());
+  assert.equal(res1.claude, 'installed');
+  assert.equal(res1.codex, 'installed');
+  assert.equal(res1.antigravity, 'installed');
+
+  const dc = JSON.parse(fs.readFileSync(claudeCfg, 'utf8'));
+  const claudeCmds = dc.hooks.Stop.flatMap((e: any) => e.hooks.map((h: any) => h.command));
+  assert.ok(claudeCmds.some((c: string) => c.includes('quota-guard --agent claude')));
+  assert.ok(claudeCmds.some((c: string) => c.includes('feishu-stop-notify.py')));
+  assert.equal(dc.model, 'x');
+
+  const dx = JSON.parse(fs.readFileSync(codexCfg, 'utf8'));
+  const codexCmds = dx.hooks.Stop.flatMap((e: any) => e.hooks.map((h: any) => h.command));
+  assert.ok(codexCmds.includes('orca-stop'));
+  assert.ok(codexCmds.some((c: string) => c.includes('feishu-agent-notify --agent codex')));
+  assert.ok(JSON.stringify(dx.hooks.UserPromptSubmit).includes('orca-prompt'));
+
+  const da = JSON.parse(fs.readFileSync(agyCfg, 'utf8'));
+  assert.ok(da['agent-brain-quota-guard']);
+  assert.ok(da['other-hook']);
+  const agyCmds = da['feishu-bridge-notify'].Stop.map((h: any) => h.command);
+  assert.ok(agyCmds.some((c: string) => c.includes('feishu-agent-notify --agent antigravity')));
+
+  assert.equal(fs.readdirSync(path.join(home, '.codex')).filter((f) => f.includes('.bak-feishu-notify-')).length, 1);
+  const second = execFileSync('python3', [installer, '--home', home], { encoding: 'utf8' });
+  const res2 = JSON.parse(second.trim());
+  assert.equal(res2.claude, 'present');
+  assert.equal(res2.codex, 'present');
+  assert.equal(res2.antigravity, 'present');
+  const dc2 = JSON.parse(fs.readFileSync(claudeCfg, 'utf8'));
+  assert.equal(dc2.hooks.Stop.flatMap((e: any) => e.hooks).filter((h: any) => String(h.command).includes('feishu-stop-notify')).length, 1);
 });

@@ -2,7 +2,7 @@
   "name": "agent-feishu-bridge",
   "displayName": "Agent 飞书桥 (Feishu Bridge)",
   "description": "飞书 ↔ VS Code 双向通信：在飞书里派发 Agent 任务到 VS Code 工作区并实时回传状态；在 VS Code / 命令行把状态提醒推送到飞书。",
-  "version": "0.20.0",
+  "version": "0.20.7",
   "publisher": "allen-local",
   "license": "MIT",
   "engines": {
@@ -341,7 +341,7 @@
         "feishuBridge.deliverQuotedToVsCodeChat": {
           "type": "boolean",
           "default": true,
-          "description": "开启后，在飞书里引用来自 VS Code Claude Code 的完成通知卡片发消息时，会通过 Claude Code 扩展把该消息投递到对应 VS Code 窗口的 Claude 聊天界面（而不是后台 headless CLI）；只有终端/后台任务或投递失败时仍走原后台续接。"
+          "description": "开启后，在飞书里引用完成通知卡片发消息时，会投递到对应的 VS Code / 终端会话而不是后台 headless CLI：VS Code Claude 卡在对应窗口的集成终端用 `claude --resume <sessionId> <prompt>` 启动；终端 Claude 卡若该会话正在 VS Code 集成终端中空闲则直接把消息发进该终端，否则在集成终端恢复会话；终端 Codex 卡在终端运行 `codex resume <threadId> <prompt>`。投递失败时回退原后台续接。"
         },
         "feishuBridge.transcribeVoice": {
           "type": "boolean",

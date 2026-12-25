@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 
 def read_event():
@@ -55,6 +56,38 @@ def find_cwd_by_thread(thread_id: str) -> str:
     return ""
 
 
+def claim_notify(key: str, window: float = 90.0) -> bool:
+    """Best-effort cross-script dedup (Codex legacy notify program + Stop hook)."""
+    if not key:
+        return True
+    path = os.environ.get("FEISHU_NOTIFY_DEDUP_FILE") or os.path.expanduser(
+        "~/.local/state/feishu-vscode-bridge/notify-dedup.json"
+    )
+    data = {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+    now = time.time()
+    data = {k: v for k, v in data.items() if isinstance(v, (int, float)) and now - v < window * 4}
+    prev = data.get(key)
+    if isinstance(prev, (int, float)) and now - prev < window:
+        return False
+    data[key] = now
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+    return True
+
+
 def main() -> int:
     if os.environ.get("FEISHU_BRIDGE_TASK_ID"):
         return 0
@@ -81,6 +114,10 @@ def main() -> int:
         "agent": "codex",
         "source": "terminal",
     }
+    turn_id = str(data.get("turn-id") or data.get("turn_id") or "").strip()
+    key = f"codex|{thread_id}|{turn_id or body[-200:]}" if thread_id else ""
+    if not os.environ.get("FEISHU_HOOK_DRY_RUN") and not claim_notify(key):
+        return 0
     if os.environ.get("FEISHU_HOOK_DRY_RUN"):
         sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         return 0

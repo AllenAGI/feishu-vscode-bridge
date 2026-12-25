@@ -13,9 +13,25 @@ import {
   DEFAULT_SETTINGS,
   TERMINAL_WORKSPACE_NAME,
   type BridgeSettings,
+  type QuotedDeliveryRequest,
+  type QuotedDeliveryResult,
   type Task,
   type WorkspaceInfo,
 } from './core/types.ts';
+import {
+  deliverClaudePeerMessage,
+  listClaudeSessionRecords,
+  matchTerminalIndex,
+  normalizeTerminalPrompt,
+  queueCodexSessionMessage,
+  readProcessParents,
+  type ClaudeSessionRecord,
+} from './core/terminalDelivery.ts';
+import {
+  buildClaudePanelInputLine,
+  pickClaudePanelChild,
+  type ActiveChildLike,
+} from './core/panelDelivery.ts';
 import { firstLine, formatClock, formatDuration, truncate } from './core/util.ts';
 import { WindowAgent } from './core/windowAgent.ts';
 
@@ -95,25 +111,149 @@ function isPathWithin(root: string, target: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+/** Live terminal CLI sessions for a session id (exclude the VS Code chat extension process). */
+function terminalCliRecords(sessionId: string, workspace: string): ClaudeSessionRecord[] {
+  return listClaudeSessionRecords(sessionId, workspace).filter(
+    (record) => (record.entrypoint || 'cli') !== 'claude-vscode',
+  );
+}
+
+/** Find the VS Code integrated terminal that is running this live Claude Code session. */
+async function findLiveClaudeTerminal(sessionId: string, workspace: string): Promise<vscode.Terminal | undefined> {
+  // Only type into an idle session: a modal prompt / permission dialog / trust dialog
+  // could interpret the text and Enter as a menu selection.
+  const records = terminalCliRecords(sessionId, workspace).filter(
+    (record) => !record.status || record.status === 'idle',
+  );
+  if (!records.length) return undefined;
+  const terminals = vscode.window.terminals;
+  if (!terminals.length) return undefined;
+  const pids: Array<number | undefined> = [];
+  for (const terminal of terminals) {
+    try {
+      pids.push(await terminal.processId);
+    } catch {
+      pids.push(undefined);
+    }
+  }
+  const parents = readProcessParents();
+  for (const record of records) {
+    const idx = matchTerminalIndex(pids, record.pid, parents);
+    if (idx >= 0) return terminals[idx];
+  }
+  return undefined;
+}
+
 /**
- * Deliver a Feishu quoted follow-up into this window's Claude Code chat UI using
- * the Claude Code extension's built-in open-session-with-initial-prompt command.
- * Only works when this window owns the target workspace and the extension is installed.
+ * Find the live Claude Code chat CLI process spawned by this VS Code extension
+ * host for a session (entrypoint claude-vscode). Terminal CLI processes for the
+ * same session are not children of this extension host and are excluded.
  */
-async function deliverClaudeChatInThisWindow(request: {
-  workspace: string;
-  sessionId: string;
-  prompt: string;
-}): Promise<{ ok: boolean; error?: string }> {
+function findLiveClaudePanelChild(sessionId: string, workspace: string): ActiveChildLike | undefined {
+  const records = listClaudeSessionRecords(sessionId, workspace);
+  const handles = (process as any)._getActiveHandles?.();
+  const list = Array.isArray(handles) ? (handles as ActiveChildLike[]) : [];
+  return pickClaudePanelChild(list, records);
+}
+
+/**
+ * Deliver a prompt into the live VS Code Claude chat (sidebar/panel) by writing
+ * the same stream-json user frame the extension itself sends to its CLI child.
+ * The CLI runs with --replay-user-messages, so the chat UI renders and executes it.
+ */
+async function deliverClaudePanelMessage(
+  sessionId: string,
+  workspace: string,
+  prompt: string,
+): Promise<QuotedDeliveryResult> {
+  let child = findLiveClaudePanelChild(sessionId, workspace);
+  let opened = false;
+  if (!child) {
+    try {
+      // No live chat process for this session yet: open/focus it in the Claude UI.
+      await vscode.commands.executeCommand('claude-vscode.editor.open', sessionId);
+      opened = true;
+    } catch {
+      /* fall through to the clear error below */
+    }
+    const deadline = Date.now() + 5000;
+    while (!child && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      child = findLiveClaudePanelChild(sessionId, workspace);
+    }
+  }
+  if (!child) {
+    return {
+      ok: false,
+      error: `找不到 VS Code Claude 聊天进程（会话 ${sessionId.slice(0, 8)}… 可能未在 Claude 聊天窗口打开，或 Claude Code 扩展未启动）`,
+    };
+  }
+  try {
+    const stdin = child.stdin;
+    if (!stdin || typeof stdin.write !== 'function') throw new Error('Claude 聊天进程 stdin 不可写');
+    if (stdin.destroyed || stdin.writableEnded) throw new Error('Claude 聊天进程已关闭');
+    stdin.write(buildClaudePanelInputLine(prompt), 'utf8');
+    return { ok: true, mode: opened ? 'panel-opened' : 'panel-input' };
+  } catch (error) {
+    return { ok: false, error: `写入 VS Code Claude 聊天失败：${errorMessage(error)}` };
+  }
+}
+
+/**
+ * Deliver a Feishu quoted follow-up into the corresponding VS Code / terminal session.
+ * - VS Code Claude completion cards: write a stream-json user frame into the live
+ *   Claude Code chat CLI child (the right sidebar / editor chat panel); the CLI
+ *   replays it to stdout so the chat UI shows the message and runs the turn.
+ * - Terminal Claude cards: if that exact session is idle in one of this window's
+ *   integrated terminals, type the prompt straight into that terminal; otherwise open
+ *   a terminal that resumes the session with `claude --resume <id> <prompt>`.
+ * - Terminal Codex cards: open a terminal running `codex resume <threadId> <prompt>`.
+ */
+async function deliverClaudeChatInThisWindow(request: QuotedDeliveryRequest): Promise<QuotedDeliveryResult> {
   const target = path.resolve(request.workspace);
+  const agent = String(request.agent || 'claude').trim().toLowerCase();
+  const source = String(request.source || 'vscode').trim().toLowerCase();
+
+  if (source === 'terminal') {
+    if (agent !== 'claude' && agent !== 'codex') {
+      return { ok: false, error: `不支持的终端 Agent：${agent}` };
+    }
+    if (!String(request.prompt ?? '').trim()) return { ok: false, error: '消息为空' };
+    if (agent === 'claude') {
+      // 1) Claude CLI running in this window's integrated terminal (idle): type directly.
+      const live = await findLiveClaudeTerminal(request.sessionId, target);
+      if (live) {
+        try {
+          live.sendText(normalizeTerminalPrompt(request.prompt), true);
+          return { ok: true, mode: 'terminal-input' };
+        } catch {
+          /* fall through to the original session's peer channel */
+        }
+      }
+      // 2) Original terminal CLI session (Windows Terminal / Orca / tmux / busy VS Code
+      //    terminal): deliver through Claude Code's local cross-session messaging socket,
+      //    so the message appears in the original session instead of a new VS Code terminal.
+      const record = terminalCliRecords(request.sessionId, target)[0];
+      if (!record) {
+        return {
+          ok: false,
+          error: `找不到正在运行的原终端 Claude Code 会话（会话 ${request.sessionId.slice(0, 8)}…）；它可能已关闭`,
+        };
+      }
+      const delivered = await deliverClaudePeerMessage(record, request.prompt, { workspace: target });
+      if (delivered.ok) return { ok: true, mode: 'terminal-input' };
+      return { ok: false, error: delivered.error || '跨会话消息投递失败' };
+    }
+    // Codex CLI: queue into the existing terminal session thread.
+    const queued = await queueCodexSessionMessage(request.sessionId, request.prompt, { cwd: target });
+    if (queued.ok) return { ok: true, mode: 'terminal-input' };
+    return { ok: false, error: queued.error || 'Codex 会话投递失败' };
+  }
+
+  if (agent !== 'claude') return { ok: false, error: `不支持的 VS Code Agent：${agent}` };
   const owns = getWorkspaces().some((w) => isPathWithin(w.path, target));
   if (!owns) return { ok: false, error: `本窗口没有打开工作区 ${path.basename(request.workspace)}` };
-  try {
-    await vscode.commands.executeCommand('claude-vscode.editor.open', request.sessionId, request.prompt);
-    return { ok: true };
-  } catch (error) {
-    return { ok: false, error: `调用 Claude Code 扩展失败：${errorMessage(error)}` };
-  }
+  return deliverClaudePanelMessage(request.sessionId, target, request.prompt);
 }
 
 /** Virtual workspace `terminal-cli`: configurable dir → latest terminal hook cwd → home. */
@@ -579,8 +719,11 @@ async function becomePrimary(): Promise<void> {
         const reg = [...listWindows(bridgeHomeDir)]
           .reverse()
           .find((r) => (r.workspaces || []).some((w) => isPathWithin(w.path, target)));
-        if (!reg) return { ok: false, error: `找不到打开工作区 ${path.basename(target)} 的 VS Code 窗口` };
-        return invokeClaudeChatOnWindow(reg, request);
+        if (reg) return invokeClaudeChatOnWindow(reg, request);
+        // Terminal sessions may live in a directory that is not an open workspace
+        // (e.g. terminal-cli): let the primary window open/attach the terminal with its cwd.
+        if (request.source === 'terminal') return deliverClaudeChatInThisWindow(request);
+        return { ok: false, error: `找不到打开工作区 ${path.basename(target)} 的 VS Code 窗口` };
       },
     });
   }

@@ -37,9 +37,52 @@ echo "CLI 已链接：$HOME/.local/bin/feishu-bridge"
 chmod +x "$ROOT/scripts/feishu-codex-notify.py" 2>/dev/null || true
 ln -sf "$ROOT/scripts/feishu-codex-notify.py" "$HOME/.local/bin/feishu-codex-notify"
 echo "Codex 完成通知脚本已链接：$HOME/.local/bin/feishu-codex-notify"
+
+chmod +x "$ROOT/scripts/feishu-agent-notify.py"
+ln -sf "$ROOT/scripts/feishu-agent-notify.py" "$HOME/.local/bin/feishu-agent-notify"
+echo "通用 Stop hook 通知脚本已链接：$HOME/.local/bin/feishu-agent-notify"
+
+chmod +x "$ROOT/scripts/feishu-stop-notify.py" 2>/dev/null || true
+if [[ -d "$HOME/.claude" ]]; then
+  mkdir -p "$HOME/.claude/hooks"
+  cp "$ROOT/scripts/feishu-stop-notify.py" "$HOME/.claude/hooks/feishu-stop-notify.py"
+  chmod +x "$HOME/.claude/hooks/feishu-stop-notify.py"
+  echo "Claude Stop hook 脚本已更新：$HOME/.claude/hooks/feishu-stop-notify.py"
+fi
+python3 "$ROOT/scripts/install-notify-hooks.py" --home "$HOME"
 if [[ -d "$HOME/.claude" ]]; then
   mkdir -p "$HOME/.claude/hooks"
   cp "$ROOT/scripts/feishu-stop-notify.py" "$HOME/.claude/hooks/feishu-stop-notify.py"
   chmod +x "$HOME/.claude/hooks/feishu-stop-notify.py"
   echo "Claude Stop hook 已更新：$HOME/.claude/hooks/feishu-stop-notify.py"
+  # Terminal CLI delivery injects into the original Claude session through Claude
+  # Code's local cc-socks peer channel; the target session accepts it only when
+  # crossSessionInbound is "accept" (default "hold" waits for manual approval).
+  python3 - "$HOME/.claude/settings.json" <<'PY'
+import json, os, shutil, sys, time
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("settings root is not an object")
+except FileNotFoundError:
+    data = {}
+except Exception as exc:
+    print(f"跳过 crossSessionInbound 设置：无法读取 {path}: {exc}", file=sys.stderr)
+    sys.exit(0)
+if data.get("crossSessionInbound") == "accept":
+    print("Claude crossSessionInbound 已是 accept")
+    sys.exit(0)
+backup = f"{path}.bak-crosssession-{time.strftime('%Y%m%d-%H%M%S')}"
+if os.path.exists(path):
+    shutil.copy2(path, backup)
+data["crossSessionInbound"] = "accept"
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+os.replace(tmp, path)
+print(f"已设置 Claude crossSessionInbound=accept（原文件备份：{backup}）")
+PY
 fi

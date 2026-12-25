@@ -109,9 +109,56 @@ export function parseCodexLine(line: string): ParsedAgentLine {
   return { kind: 'log' };
 }
 
+/** Antigravity CLI `agy --output-format stream-json -p=...` line parser. */
+export function parseAntigravityLine(line: string): ParsedAgentLine {
+  const trimmed = line.trim();
+  if (!trimmed) return { kind: 'log' };
+  let o: any;
+  try {
+    o = JSON.parse(trimmed);
+  } catch {
+    return { kind: 'text', text: trimmed };
+  }
+  if (!o || typeof o !== 'object') return { kind: 'log' };
+  if (o.event === 'init') {
+    const out: ParsedAgentLine = { kind: 'progress', text: '会话已启动' };
+    const id = o.conversation_id ?? o.init?.conversation_id;
+    if (typeof id === 'string' && id) out.sessionId = id;
+    return out;
+  }
+  if (o.event === 'step_update') {
+    const step = o.step_update ?? {};
+    if (step.step_type === 'agent_response' && step.state === 'ACTIVE') {
+      const delta = typeof step.text_delta === 'string' ? step.text_delta.trim() : '';
+      if (delta) return { kind: 'progress', text: delta };
+    }
+    return { kind: 'log' };
+  }
+  if (o.event === 'result') {
+    const res = o.result ?? {};
+    const ok = String(res.status ?? '').toUpperCase() === 'SUCCESS';
+    const text = typeof res.response === 'string' ? res.response : '';
+    let errorText = typeof res.error === 'string' ? res.error : '';
+    if (!errorText && typeof res.error === 'object' && res.error) {
+      errorText = typeof res.error.message === 'string' ? res.error.message : JSON.stringify(res.error);
+    }
+    const out: ParsedAgentLine = ok
+      ? { kind: 'result', text, isError: false }
+      : { kind: 'error', text: errorText || text || `Antigravity 执行失败（${res.status ?? 'unknown'}）` };
+    if (typeof res.conversation_id === 'string' && res.conversation_id) out.sessionId = res.conversation_id;
+    return out;
+  }
+  if (o.event === 'error' || o.error) {
+    const msg = o.message ?? o.error?.message ?? o.error ?? trimmed;
+    return { kind: 'error', text: typeof msg === 'string' ? msg : JSON.stringify(msg).slice(0, 500) };
+  }
+  return { kind: 'log' };
+}
+
 export function parseAgentLine(agent: string, line: string): ParsedAgentLine {
   if (agent === 'claude') return parseClaudeLine(line);
   if (agent === 'codex') return parseCodexLine(line);
+  if (agent === 'antigravity') return parseAntigravityLine(line);
   // Custom agents: accept either Claude/Codex style JSON or plain text.
   const trimmed = line.trim();
   if (!trimmed) return { kind: 'log' };

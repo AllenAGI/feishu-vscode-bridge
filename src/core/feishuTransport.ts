@@ -1,4 +1,5 @@
 import * as lark from '@larksuiteoapi/node-sdk';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type {
@@ -17,6 +18,225 @@ export interface OpenApiTransportOptions {
   domain?: 'feishu' | 'lark';
   log: (line: string) => void;
   onStateChange?: (state: ConnectionState, detail?: string, error?: string) => void;
+  /** File where the last processed message time + recent message ids are persisted for catch-up. */
+  catchUpFile?: string;
+  /** Maximum lookback window for missed-message catch-up (default 1800s). */
+  catchUpMaxSeconds?: number;
+  /** Extra chat ids (e.g. p2p chats) to include when catching up missed messages. */
+  getCatchUpChatIds?: () => string[];
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** 32-char hex idempotency key for Feishu message create/reply dedup. */
+export function newMessageUuid(): string {
+  return crypto.randomBytes(16).toString('hex');
+}
+
+const RETRYABLE_NETWORK_CODES = new Set([
+  'ECONNABORTED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'EPIPE',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+]);
+const RETRYABLE_FEISHU_CODES = new Set([99991400, 99991403]);
+const RETRYABLE_MESSAGE_RE =
+  /(timeout|timed out|socket hang up|ECONNRESET|ETIMEDOUT|EAI_AGAIN|EPIPE|service unavailable|bad gateway|gateway timeout|status code 5\d\d)/i;
+
+/** Transient errors worth retrying: network failures, timeouts, 429/5xx, Feishu rate-limit codes. */
+export function isRetryableApiError(error: unknown): boolean {
+  if (!error) return false;
+  const err = error as any;
+  if (typeof err.code === 'string' && RETRYABLE_NETWORK_CODES.has(err.code)) return true;
+  if (typeof err.code === 'number' && RETRYABLE_FEISHU_CODES.has(err.code)) return true;
+  const status = Number(err.response?.status ?? err.status ?? err.statusCode ?? 0);
+  if (status === 429 || status === 408 || (status >= 500 && status <= 599)) return true;
+  const message = typeof err.message === 'string' ? err.message : String(error);
+  if (RETRYABLE_MESSAGE_RE.test(message)) return true;
+  const codeMatch = /code\s+(\d+)/i.exec(message);
+  if (codeMatch && RETRYABLE_FEISHU_CODES.has(Number(codeMatch[1]))) return true;
+  return false;
+}
+
+/** Run an API call with bounded exponential-ish backoff; non-retryable errors are thrown immediately. */
+export async function runWithRetry<T>(
+  label: string,
+  fn: (attempt: number) => Promise<T>,
+  opts: { delaysMs?: number[]; log?: (line: string) => void } = {},
+): Promise<T> {
+  const delays = opts.delaysMs ?? [600, 1800];
+  const attempts = delays.length + 1;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await fn(attempt);
+    } catch (error) {
+      lastError = error;
+      if (attempt >= attempts || !isRetryableApiError(error)) throw error;
+      const delay = delays[attempt - 1] ?? 1800;
+      opts.log?.(`${label}失败，${delay}ms 后重试（${attempt + 1}/${attempts}）：${describeError(error)}`);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  throw lastError;
+}
+
+export const CATCHUP_MAX_WINDOW_MS = 30 * 60 * 1000;
+/** Local clock may lag behind Feishu servers; allow future-dated messages/end_time within this slack. */
+const CATCHUP_FUTURE_SLACK_MS = 120 * 1000;
+const CATCHUP_SUPPORTED_TYPES = new Set(['text', 'post', 'audio']);
+
+export interface CatchUpStats {
+  chats: number;
+  delivered: number;
+  skipped: number;
+  failed: boolean;
+}
+
+/**
+ * Convert one item from `im.message.list` into the event payload shape used by
+ * `handleIncomingEvent`. Returns null for bot/other-sender messages, deleted
+ * messages, and message types the bridge does not act on.
+ */
+export function messageListItemToEvent(item: any, chatType: string): any | null {
+  if (!item || item.deleted) return null;
+  const sender = item.sender;
+  if (!sender || sender.sender_type !== 'user') return null;
+  if (sender.id_type && sender.id_type !== 'open_id') return null;
+  if (!sender.id) return null;
+  if (!CATCHUP_SUPPORTED_TYPES.has(String(item.msg_type ?? ''))) return null;
+  if (!item.message_id || !item.chat_id) return null;
+  const message = {
+    message_id: String(item.message_id),
+    chat_id: String(item.chat_id),
+    chat_type: chatType,
+    message_type: String(item.msg_type),
+    content: String(item.body?.content ?? '{}'),
+    mentions: Array.isArray(item.mentions) ? item.mentions : [],
+    parent_id: item.parent_id,
+    root_id: item.root_id,
+    thread_id: item.thread_id,
+    create_time: item.create_time,
+  };
+  return {
+    message,
+    sender: { sender_type: 'user', sender_id: { open_id: String(sender.id) } },
+  };
+}
+
+export interface CatchUpDeps {
+  /** `client.im` (chat.list / chat.get / message.list) — injectable for tests. */
+  im: any;
+  /** Earliest message time to replay (ms epoch). */
+  sinceMs: number;
+  /** Current time (ms epoch). */
+  nowMs: number;
+  maxWindowMs?: number;
+  /** Extra chat ids not returned by chat.list (notably p2p chats). */
+  knownChatIds?: string[];
+  /** Message ids already processed (recent ring persisted by the transport). */
+  ignoreMessageIds?: Set<string>;
+  log?: (line: string) => void;
+  onEvent: (data: any) => void | Promise<void>;
+}
+
+/** Fetch messages sent while the long connection was down and replay them via onEvent. */
+export async function catchUpMissedMessages(deps: CatchUpDeps): Promise<CatchUpStats> {
+  const stats: CatchUpStats = { chats: 0, delivered: 0, skipped: 0, failed: false };
+  const { im, log } = deps;
+  const maxWindowMs = deps.maxWindowMs ?? CATCHUP_MAX_WINDOW_MS;
+  const fromMs = Math.max(deps.sinceMs, deps.nowMs - maxWindowMs);
+  const startSec = String(Math.max(0, Math.floor(fromMs / 1000)));
+  const endSec = String(Math.floor((deps.nowMs + CATCHUP_FUTURE_SLACK_MS) / 1000));
+  const chatTypes = new Map<string, string>();
+
+  // 1) Groups the bot is in (chat.list does not include p2p chats).
+  try {
+    let pageToken: string | undefined;
+    for (let page = 0; page < 10; page += 1) {
+      const resp: any = await im.chat.list({
+        params: { page_size: 100, ...(pageToken ? { page_token: pageToken } : {}) },
+      });
+      for (const item of resp?.data?.items ?? []) {
+        if (!item?.chat_id) continue;
+        chatTypes.set(String(item.chat_id), item.chat_mode === 'p2p' ? 'p2p' : 'group');
+      }
+      if (!resp?.data?.has_more || !resp?.data?.page_token) break;
+      pageToken = String(resp.data.page_token);
+    }
+  } catch (error) {
+    stats.failed = true;
+    log?.(`补拉消息：获取群列表失败：${describeError(error)}`);
+  }
+
+  // 2) Known chats from bridge state (covers p2p chats and groups the bot list misses).
+  for (const raw of deps.knownChatIds ?? []) {
+    const chatId = String(raw ?? '').trim();
+    if (!chatId || chatTypes.has(chatId)) continue;
+    chatTypes.set(chatId, '');
+  }
+  for (const [chatId, knownType] of [...chatTypes.entries()]) {
+    if (knownType) continue;
+    try {
+      const resp: any = await im.chat.get({ path: { chat_id: chatId } });
+      const mode = resp?.data?.chat_mode ?? resp?.data?.chat?.chat_mode ?? '';
+      chatTypes.set(chatId, mode === 'p2p' ? 'p2p' : 'group');
+    } catch (error) {
+      stats.failed = true;
+      log?.(`补拉消息：查询会话 ${chatId} 类型失败：${describeError(error)}`);
+      chatTypes.delete(chatId);
+    }
+  }
+
+  // 3) Per chat, page through history since fromMs.
+  const seenIds = new Set<string>();
+  for (const [chatId, chatType] of chatTypes) {
+    stats.chats += 1;
+    let pageToken: string | undefined;
+    try {
+      for (let page = 0; page < 10; page += 1) {
+        const resp: any = await im.message.list({
+          params: {
+            container_id_type: 'chat',
+            container_id: chatId,
+            start_time: startSec,
+            end_time: endSec,
+            sort_type: 'ByCreateTimeAsc',
+            page_size: 50,
+            user_id_type: 'open_id',
+            ...(pageToken ? { page_token: pageToken } : {}),
+          },
+        });
+        for (const item of resp?.data?.items ?? []) {
+          const id = String(item?.message_id ?? '');
+          if (!id || seenIds.has(id) || deps.ignoreMessageIds?.has(id)) continue;
+          seenIds.add(id);
+          const created = Number(item?.create_time ?? NaN);
+          const createdMs = Number.isFinite(created) && created > 0 ? (created < 1e12 ? created * 1000 : created) : undefined;
+          if (createdMs !== undefined && (createdMs < fromMs - 1000 || createdMs > deps.nowMs + CATCHUP_FUTURE_SLACK_MS)) continue;
+          const event = messageListItemToEvent(item, chatType);
+          if (!event) {
+            stats.skipped += 1;
+            continue;
+          }
+          await deps.onEvent(event);
+          stats.delivered += 1;
+        }
+        if (!resp?.data?.has_more || !resp?.data?.page_token) break;
+        pageToken = String(resp.data.page_token);
+      }
+    } catch (error) {
+      stats.failed = true;
+      log?.(`补拉消息：读取会话 ${chatId} 历史失败：${describeError(error)}`);
+    }
+  }
+  return stats;
 }
 
 function apiBase(domain: 'feishu' | 'lark' | undefined): string {
@@ -109,8 +329,21 @@ export class OpenApiTransport implements Transport {
   private detail = '';
   private error = '';
   private stopped = false;
+  private connected = false;
+  private watchdog: NodeJS.Timeout | null = null;
+  private dispatcher: lark.EventDispatcher | null = null;
+  private lastSeenMs = 0;
+  private hasPersistedSeen = false;
+  private resumeBaselineMs = 0;
+  private firstReady = true;
+  private catchingUp = false;
+  private recentIds: string[] = [];
+  private recentIdSet = new Set<string>();
 
   private static readonly REQUEST_TIMEOUT_MS = 12000;
+  private static readonly SEND_RETRY_DELAYS_MS = [600, 1800];
+  private static readonly RECONNECT_WATCHDOG_MS = 20000;
+  private static readonly RECENT_ID_LIMIT = 300;
 
   private static httpWithTimeout(): lark.HttpInstance {
     const base = lark.defaultHttpInstance;
@@ -145,6 +378,7 @@ export class OpenApiTransport implements Transport {
 
   constructor(opts: OpenApiTransportOptions) {
     this.opts = opts;
+    this.loadPersistedSeen();
     const logger = {
       error: (...args: unknown[]) => this.opts.log(`[lark:error] ${args.map((a) => String(a)).join(' ')}`),
       warn: (...args: unknown[]) => this.opts.log(`[lark:warn] ${args.map((a) => String(a)).join(' ')}`),
@@ -189,8 +423,10 @@ export class OpenApiTransport implements Transport {
 
   async start(): Promise<void> {
     this.stopped = false;
+    this.connected = false;
+    this.firstReady = true;
+    this.resumeBaselineMs = this.hasPersistedSeen ? this.lastSeenMs : 0;
     this.setState('connecting', '正在建立飞书长连接…');
-    const domain = this.opts.domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu;
     const logger = {
       error: (...args: unknown[]) => this.opts.log(`[lark:ws:error] ${args.map((a) => String(a)).join(' ')}`),
       warn: (...args: unknown[]) => this.opts.log(`[lark:ws:warn] ${args.map((a) => String(a)).join(' ')}`),
@@ -198,37 +434,7 @@ export class OpenApiTransport implements Transport {
       debug: () => undefined,
       trace: () => undefined,
     };
-    const ws = new lark.WSClient({
-      appId: this.opts.appId,
-      appSecret: this.opts.appSecret,
-      domain,
-      loggerLevel: lark.LoggerLevel.error,
-      logger,
-      autoReconnect: true,
-      onReady: () => {
-        if (this.stopped) return;
-        this.opts.log('飞书长连接已建立');
-        this.setState('connected', '长连接已建立');
-      },
-      onReconnecting: () => {
-        if (this.stopped) return;
-        this.opts.log('飞书长连接断开，正在重连…');
-        this.setState('connecting', '长连接断开，正在重连…');
-      },
-      onReconnected: () => {
-        if (this.stopped) return;
-        this.opts.log('飞书长连接已重新建立');
-        this.setState('connected', '长连接已建立');
-      },
-      onError: (err: Error) => {
-        if (this.stopped) return;
-        this.opts.log(`飞书长连接出错：${err?.message ?? String(err)}`);
-        this.setState('error', '', err?.message ?? String(err));
-      },
-    });
-    this.ws = ws;
-
-    const dispatcher = new lark.EventDispatcher({ loggerLevel: lark.LoggerLevel.error, logger }).register({
+    this.dispatcher = new lark.EventDispatcher({ loggerLevel: lark.LoggerLevel.error, logger }).register({
       'im.message.receive_v1': async (data: any) => {
         try {
           await this.handleIncomingEvent(data);
@@ -246,8 +452,224 @@ export class OpenApiTransport implements Transport {
         }
       },
     });
+    await this.connectWs(logger);
+    if (!this.connected && !this.stopped) this.scheduleWatchdog('建立连接');
+  }
 
-    await ws.start({ eventDispatcher: dispatcher });
+  private async connectWs(logger: {
+    error: (...args: unknown[]) => void;
+    warn: (...args: unknown[]) => void;
+    info: () => void;
+    debug: () => void;
+    trace: () => void;
+  }): Promise<void> {
+    const ws = new lark.WSClient({
+      appId: this.opts.appId,
+      appSecret: this.opts.appSecret,
+      domain: this.opts.domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu,
+      loggerLevel: lark.LoggerLevel.error,
+      logger,
+      autoReconnect: true,
+      handshakeTimeoutMs: 10000,
+      wsConfig: { pingTimeout: 30 },
+      onReady: () => {
+        if (this.stopped) return;
+        this.connected = true;
+        this.clearWatchdog();
+        this.opts.log('飞书长连接已建立');
+        this.logWsConfig();
+        this.setState('connected', '长连接已建立');
+        const baseline = this.firstReady ? this.resumeBaselineMs : this.lastSeenMs;
+        this.firstReady = false;
+        void this.runCatchUp('连接建立', baseline);
+      },
+      onReconnecting: () => {
+        if (this.stopped) return;
+        this.connected = false;
+        this.opts.log('飞书长连接断开，正在重连…');
+        this.setState('connecting', '长连接断开，正在重连…');
+        this.scheduleWatchdog('断线');
+      },
+      onReconnected: () => {
+        if (this.stopped) return;
+        this.connected = true;
+        this.clearWatchdog();
+        this.opts.log('飞书长连接已重新建立');
+        this.logWsConfig();
+        this.setState('connected', '长连接已建立');
+        void this.runCatchUp('重连成功', this.lastSeenMs);
+      },
+      onError: (err: Error) => {
+        if (this.stopped) return;
+        this.connected = false;
+        this.opts.log(`飞书长连接出错：${err?.message ?? String(err)}`);
+        this.setState('error', '', err?.message ?? String(err));
+        this.scheduleWatchdog('出错');
+      },
+    });
+    this.ws = ws;
+    await ws.start({ eventDispatcher: this.dispatcher! });
+  }
+
+  private logWsConfig(): void {
+    try {
+      const cfg = (this.ws as any)?.wsConfig?.getWS?.();
+      if (!cfg) return;
+      const secs = (value: unknown) => Math.round(Number(value) / 1000);
+      this.opts.log(
+        `飞书长连接参数：ping ${secs(cfg.pingInterval)}s，重连间隔 ${secs(cfg.reconnectInterval)}s，重连随机延迟 ${secs(cfg.reconnectNonce)}s`,
+      );
+    } catch {
+      /* best effort */
+    }
+  }
+
+  private scheduleWatchdog(reason: string): void {
+    if (this.stopped || this.watchdog || this.connected) return;
+    this.watchdog = setTimeout(() => {
+      this.watchdog = null;
+      if (this.stopped || this.connected) return;
+      void this.forceReconnect(reason);
+    }, OpenApiTransport.RECONNECT_WATCHDOG_MS);
+    this.watchdog.unref?.();
+  }
+
+  private clearWatchdog(): void {
+    if (this.watchdog) {
+      clearTimeout(this.watchdog);
+      this.watchdog = null;
+    }
+  }
+
+  /** The SDK may wait up to ~120s + random nonce before retrying; rebuild the socket sooner. */
+  private async forceReconnect(reason: string): Promise<void> {
+    if (this.stopped || this.connected) return;
+    const waitSec = Math.round(OpenApiTransport.RECONNECT_WATCHDOG_MS / 1000);
+    this.opts.log(`飞书长连接${reason}后超过 ${waitSec}s 未恢复，重建连接…`);
+    try {
+      this.ws?.close({ force: true });
+    } catch {
+      /* ignore */
+    }
+    this.ws = null;
+    this.setState('connecting', '正在重建飞书长连接…');
+    const logger = {
+      error: (...args: unknown[]) => this.opts.log(`[lark:ws:error] ${args.map((a) => String(a)).join(' ')}`),
+      warn: (...args: unknown[]) => this.opts.log(`[lark:ws:warn] ${args.map((a) => String(a)).join(' ')}`),
+      info: () => undefined,
+      debug: () => undefined,
+      trace: () => undefined,
+    };
+    try {
+      await this.connectWs(logger);
+    } catch (error) {
+      const msg = describeError(error);
+      this.opts.log(`飞书长连接重建失败：${msg}`);
+      this.setState('error', '', msg);
+    }
+    if (!this.connected && !this.stopped) this.scheduleWatchdog('重建连接');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Missed-message catch-up (long-connection events are not replayed while offline)
+
+  private loadPersistedSeen(): void {
+    this.lastSeenMs = 0;
+    this.hasPersistedSeen = false;
+    this.recentIds = [];
+    this.recentIdSet.clear();
+    const file = this.opts.catchUpFile;
+    if (!file) return;
+    try {
+      if (!fs.existsSync(file)) return;
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const value = typeof raw === 'number' ? raw : Number(raw?.lastSeenMs);
+      if (Number.isFinite(value) && value > 0) {
+        this.lastSeenMs = value;
+        this.hasPersistedSeen = true;
+      }
+      const ids = Array.isArray(raw?.recentIds) ? raw.recentIds : raw?.recentIds ? [raw.recentIds] : [];
+      for (const id of ids.slice(-OpenApiTransport.RECENT_ID_LIMIT)) {
+        if (typeof id === 'string' && id) {
+          this.recentIds.push(id);
+          this.recentIdSet.add(id);
+        }
+      }
+    } catch {
+      /* corrupted state file: start clean */
+    }
+  }
+
+  private persistSeen(): void {
+    const file = this.opts.catchUpFile;
+    if (!file) return;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ lastSeenMs: this.lastSeenMs, recentIds: this.recentIds }));
+    } catch {
+      /* best effort */
+    }
+  }
+
+  private markSeen(ms: number): void {
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    if (ms > this.lastSeenMs) {
+      this.lastSeenMs = ms;
+      this.hasPersistedSeen = true;
+      this.persistSeen();
+    }
+  }
+
+  private rememberId(id: string): void {
+    if (!id || this.recentIdSet.has(id)) return;
+    this.recentIds.push(id);
+    this.recentIdSet.add(id);
+    while (this.recentIds.length > OpenApiTransport.RECENT_ID_LIMIT) {
+      const old = this.recentIds.shift();
+      if (old) this.recentIdSet.delete(old);
+    }
+    this.persistSeen();
+  }
+
+  private async runCatchUp(reason: string, baselineMs: number): Promise<void> {
+    if (this.stopped || this.catchingUp) return;
+    const now = Date.now();
+    if (baselineMs <= 0) {
+      // First ever start: baseline now instead of replaying old history.
+      this.markSeen(now);
+      this.persistSeen();
+      return;
+    }
+    this.catchingUp = true;
+    try {
+      const maxWindowMs = this.opts.catchUpMaxSeconds
+        ? Math.max(0, this.opts.catchUpMaxSeconds * 1000)
+        : CATCHUP_MAX_WINDOW_MS;
+      const sinceMs = Math.max(baselineMs - 2000, now - maxWindowMs);
+      if (sinceMs >= now) {
+        // Local clock moved backwards; skip this round rather than querying an invalid range.
+        this.markSeen(now);
+        return;
+      }
+      const stats = await catchUpMissedMessages({
+        im: this.client.im as any,
+        sinceMs,
+        nowMs: now,
+        maxWindowMs,
+        knownChatIds: this.opts.getCatchUpChatIds?.() ?? [],
+        ignoreMessageIds: this.recentIdSet,
+        log: this.opts.log,
+        onEvent: (data) => this.handleIncomingEvent(data),
+      });
+      if (!stats.failed) this.markSeen(now);
+      this.opts.log(
+        `飞书消息补拉（${reason}）：检查 ${stats.chats} 个会话，补回 ${stats.delivered} 条${stats.skipped ? `，跳过 ${stats.skipped} 条` : ''}${stats.failed ? '（部分失败）' : ''}`,
+      );
+    } catch (error) {
+      this.opts.log(`飞书消息补拉出错：${describeError(error)}`);
+    } finally {
+      this.catchingUp = false;
+    }
   }
 
   private async handleIncomingEvent(data: any): Promise<void> {
@@ -255,6 +677,12 @@ export class OpenApiTransport implements Transport {
     const sender = data?.sender;
     if (!msg || !sender) return;
     if (sender.sender_type && sender.sender_type !== 'user') return;
+    const rawMessageId = String(msg.message_id ?? '');
+    if (rawMessageId) this.rememberId(rawMessageId);
+    const createdRaw = Number(msg.create_time);
+    if (Number.isFinite(createdRaw) && createdRaw > 0) {
+      this.markSeen(createdRaw < 1e12 ? createdRaw * 1000 : createdRaw);
+    }
     const senderOpenId = String(sender.sender_id?.open_id ?? '');
     let { text, mentionCount } = extractMessageText(msg);
     let audio: IncomingMessage['audio'];
@@ -332,19 +760,32 @@ export class OpenApiTransport implements Transport {
     }
   }
 
+  private retryOptions() {
+    return { delaysMs: OpenApiTransport.SEND_RETRY_DELAYS_MS, log: (line: string) => this.opts.log(line) };
+  }
+
   async sendCard(target: SendTarget, card: object): Promise<string | undefined> {
     const receiveIdType = target.receiveIdType as 'open_id' | 'chat_id' | 'user_id' | 'email';
-    const resp = await this.timedApi('飞书发送消息', () =>
-      this.client.im.message.create({
-        params: { receive_id_type: receiveIdType },
-        data: {
-          receive_id: target.receiveId,
-          msg_type: 'interactive',
-          content: JSON.stringify(card),
-        },
-      }),
+    // One uuid per logical send: retries after a timeout are deduplicated by Feishu.
+    const uuid = newMessageUuid();
+    const resp = await runWithRetry(
+      '飞书发送消息',
+      () =>
+        this.timedApi('飞书发送消息', async () => {
+          const result = await this.client.im.message.create({
+            params: { receive_id_type: receiveIdType },
+            data: {
+              receive_id: target.receiveId,
+              msg_type: 'interactive',
+              content: JSON.stringify(card),
+              uuid,
+            },
+          });
+          this.checkResp(result, '发送消息');
+          return result;
+        }),
+      this.retryOptions(),
     );
-    this.checkResp(resp, '发送消息');
     return resp?.data?.message_id;
   }
 
@@ -353,17 +794,25 @@ export class OpenApiTransport implements Transport {
     card: object,
     opts?: { replyInThread?: boolean },
   ): Promise<string | undefined> {
-    const resp = await this.timedApi('飞书回复卡片', () =>
-      this.client.im.message.reply({
-        path: { message_id: messageId },
-        data: {
-          msg_type: 'interactive',
-          content: JSON.stringify(card),
-          ...(opts?.replyInThread ? { reply_in_thread: true } : {}),
-        },
-      }),
+    const uuid = newMessageUuid();
+    const resp = await runWithRetry(
+      '飞书回复卡片',
+      () =>
+        this.timedApi('飞书回复卡片', async () => {
+          const result = await this.client.im.message.reply({
+            path: { message_id: messageId },
+            data: {
+              msg_type: 'interactive',
+              content: JSON.stringify(card),
+              uuid,
+              ...(opts?.replyInThread ? { reply_in_thread: true } : {}),
+            },
+          });
+          this.checkResp(result, '回复消息');
+          return result;
+        }),
+      this.retryOptions(),
     );
-    this.checkResp(resp, '回复消息');
     return resp?.data?.message_id;
   }
 
@@ -380,17 +829,30 @@ export class OpenApiTransport implements Transport {
   }
 
   async patchCard(messageId: string, card: object): Promise<void> {
-    const resp = await this.timedApi('飞书更新卡片', () =>
-      this.client.im.message.patch({
-        path: { message_id: messageId },
-        data: { content: JSON.stringify(card) },
-      }),
+    await runWithRetry(
+      '飞书更新卡片',
+      () =>
+        this.timedApi('飞书更新卡片', async () => {
+          const result = await this.client.im.message.patch({
+            path: { message_id: messageId },
+            data: { content: JSON.stringify(card) },
+          });
+          this.checkResp(result, '更新卡片');
+          return result;
+        }),
+      this.retryOptions(),
     );
-    this.checkResp(resp, '更新卡片');
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.clearWatchdog();
+    this.connected = false;
+    try {
+      this.persistSeen();
+    } catch {
+      /* ignore */
+    }
     try {
       this.ws?.close({ force: true });
     } catch {

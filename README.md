@@ -16,19 +16,36 @@
 - 聊天命令：`/help`、`/status`、`/ws`（切换工作区）、`/agent`（切换 Agent）、`/list`、`/log`、`/stop`、`/retry`、`/id`。
 - 只接受 `allowedOpenIds` 里的用户；陌生人发消息会收到带自己 `open_id` 的授权提示，不会执行任何操作。
 
-**引用 VS Code Claude 卡片投递到 VS Code 聊天界面（v0.20.0）**
+**引用 VS Code Claude 通知卡投递到原聊天界面（v0.20.3）**
 
-- 在飞书里**引用来源为 VS Code Claude Code 的完成通知卡片**发文字时，桥不再在后台上新任务，而是把消息投递到对应 VS Code 窗口的 Claude 聊天界面：目标窗口的 `WindowAgent` 调用 Claude Code 扩展命令 `claude-vscode.editor.open(sessionId, initialPrompt)`，直接打开/续写该会话并显示你的消息；飞书侧回复「💻 已投递到 VS Code Claude 聊天」确认卡，完成后仍由 Stop Hook 推送结果通知卡片到飞书。
-- 支持主窗口和另一个注册的 VS Code 窗口（按通知记录的工作区找到持有该工作区的窗口）；仅处理 `source=vscode`、`agent=claude` 且带 `sessionId` 的引用上下文。
-- 设置 `feishuBridge.deliverQuotedToVsCodeChat` 默认 `true`，设为 `false` 可关闭；目标窗口未打开/未安装 Claude Code 扩展/投递失败时会回复「⚠️ VS Code 聊天投递失败，改走后台任务」并自动回退原来的 headless 续接，消息不会丢。
-- 终端 Claude Code / Codex 的交互 TUI 没有外部注入接口，引用终端通知卡仍走后台 `--resume` / `codex exec resume`（写入同一 session 记录，重开/恢复可见；Codex 活跃会话可能 thread-store conflict）。
+- 在飞书里**引用来源为 VS Code Claude Code 的完成通知卡片**发文字时，桥会把消息投递到对应 VS Code 窗口里**正在运行的 Claude Code 聊天界面（右侧/侧边栏或已打开的聊天面板）**，不会另开 VS Code 集成终端：
+  - 目标窗口的 `WindowAgent` 读取 `~/.claude/sessions/<pid>.json` 找到该 `sessionId` 对应的 Claude 会话进程（`entrypoint=claude-vscode`），并在本窗口扩展宿主进程的活跃子进程中按 pid 找到该聊天 CLI 的 stdin；
+  - 直接写入 Claude Code 扩展同款的 stream-json 用户消息帧（`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"…"}]},...}`）；扩展以 `--input-format stream-json --replay-user-messages` 启动，CLI 会把用户消息回显给扩展，原聊天界面立即显示你的消息并执行本轮对话，完成后 Stop Hook 照常把结果通知推回飞书通知群；
+  - 如果该会话当前没在 Claude 聊天界面打开（找不到活跃子进程），会先调用 `claude-vscode.editor.open(sessionId)` 打开/聚焦该会话，等聊天进程起来后再注入；仍失败则回复「⚠️ VS Code 聊天投递失败，改走后台任务」并回退 headless 续接，**不会投递到终端**。
+  - 飞书侧成功回复「💻 已投递到 VS Code Claude 聊天」确认卡。
+- **引用终端 Claude Code 完成通知卡投递到原终端会话（v0.20.4 / v0.20.5）**：桥读取 `~/.claude/sessions/<pid>.json` 找到该 `sessionId` 对应的活进程：
+  - 如果它正跑在本窗口某个 VS Code 集成终端里且处于空闲状态，就通过 `terminal.sendText` 把消息直接输入到那个终端会话（不新开进程、不写重复会话）；
+  - 其它情况（Windows Terminal / Orca / 外部终端 / 忙碌的 VS Code 终端）走 Claude Code 本地跨会话消息通道：用 `~/.claude/sessions/<pid>.*.key` 里的 `peerToken` 连接该会话的 `messagingSocketPath`（`$XDG_RUNTIME_DIR/cc-socks/<pid>.sock`），发送 auth + user 消息帧，消息会**直接出现在原终端正在聊的 Claude CLI 会话里**并开始本轮回复，不再新开 VS Code 集成终端，也不会跳到右侧 Claude 插件栏会话。v0.20.5 起消息内容包在 Claude Code 的 `<cross-session-message from-name="飞书会话">` 信封里，TUI 显示为 **`Message from @飞书会话: …`**，不再是「Another Claude session sent a message」。
+  - 该通道要求目标 Claude 会话允许自动接收跨会话消息：在 `~/.claude/settings.json` 设置 `"crossSessionInbound": "accept"`（默认是 `hold`，消息会被扣在目标终端等待人工批准；项目 `.claude/settings*.json` 若设为 `hold/refuse` 会覆盖）。`scripts/install-local.sh` 会在备份后自动补上这一项。
+- **引用终端 Codex 完成通知卡**时，使用官方 `codex queue --thread <threadId> --message <prompt>` 把消息直接排队到该终端正在运行的 Codex 会话（不再新开 VS Code 终端执行 `codex resume`）。
+- 飞书侧成功回复「💻 已投递到终端会话」确认卡；原终端会话都已退出/找不到或投递失败时回复「⚠️ 终端会话投递失败，改走后台任务」并回退 headless 续接，不再擅自打开 VS Code 终端或右侧插件栏会话。
+- 说明：VS Code 聊天投递依赖 Claude Code 扩展的会话进程与 stdin 协议（未公开接口），只支持 VS Code Claude；终端 Claude 原会话投递依赖 Claude Code 的本地跨会话消息协议（未公开接口，版本升级可能变化），终端 Codex 投递依赖 `codex queue`（v0.179+）。直接输入 VS Code 集成终端只在该 Claude 会话 `status=idle` 时进行，避免在权限/信任弹窗上误按回车。
+- 支持主窗口和另一个注册的 VS Code 窗口（按通知记录的工作区找到持有该工作区的窗口；终端会话的 cwd 不是任何 VS Code 工作区时由主窗口执行跨会话投递）；仅处理带 `sessionId` 的 `source=vscode,agent=claude` 和 `source=terminal,agent=claude|codex` 引用上下文。
+- 设置 `feishuBridge.deliverQuotedToVsCodeChat` 默认 `true`，设为 `false` 可关闭；目标窗口未打开/未找到聊天进程/投递失败时会回复「⚠️ VS Code 聊天投递失败，改走后台任务」或「⚠️ 终端会话投递失败，改走后台任务」并自动回退原来的 headless 续接，消息不会丢。
+
+**收发可靠性：重试 + 断线补拉（v0.20.6）**
+
+- **发送统一重试 + 幂等**：`sendCard` / `replyCard` / `patchCard` 对网络错误、超时、HTTP 429/5xx 和飞书限流码（99991400/99991403）自动重试 2 次（约 0.6s、1.8s 后）；每次逻辑发送生成 32 位 `uuid` 交给飞书消息去重接口，重试不会产生重复消息（桥自身的 flush/完成提醒不再叠加重复重试）。
+- **断线漏消息补拉**：桥把已处理消息的 `lastSeenMs` 与最近 300 条消息 ID 持久化到 `data/last-seen.json`；首次连接（含 VS Code 重载后的新主窗口）和每次断线重连后，会调 `im.chat.list` + 本地已知会话（含私聊）逐会话用 `im.message.list` 补拉断线期间（最多回溯 30 分钟）的用户消息（文本/富文本/语音）并走正常消息处理，已处理过的消息按 ID 跳过。日志写「飞书消息补拉（连接建立/重连成功）：检查 N 个会话，补回 M 条」。
+- **更快发现/恢复连接**：长连接握手 10s 超时、`pingTimeout=30s`；断线/出错后若 20s 内仍未恢复，桥会强制关闭旧连接并重建（不再等 SDK 默认的网络配置间隔 + 随机延迟）；连接建立时日志会打印服务端下发的 ping/重连间隔参数便于排查。
+- **说明**：卡片按钮点击（`card.action.trigger`）在断线期间无法补拉；补拉窗口上限 30 分钟，超出窗口的旧消息不会自动执行。
 
 **卡片更新抗卡顿（v0.19.1）**
 
 - 飞书 OpenAPI 请求统一加 12 秒超时，并在耗时 ≥4 秒或失败时写入桥日志，避免一次网络/接口卡住让后续卡片更新无限排队。
 - 同一任务的卡片刷新改为单飞合并（single-flight）：进度刷新正在发送时只用「dirty」标记，完成后最多再发一次最新状态；任务结束时直接以终态收尾，避免旧进度 patch 排队把完成卡片拖后几分钟。
-- 首次任务卡片若 `replyCard` 失败/超时，自动改用顶层 `sendCard` 兜底；长任务完成/失败顶层提醒失败时自动重试一次。
-- 说明：引用续聊由独立 CLI 进程续接同一 session 时，它会把消息与回答写入对应 session 记录，重新打开/恢复该会话可见，但不会实时注入已打开的终端 TUI；VS Code Claude 通知卡已由 v0.20.0 改为投递到 VS Code 聊天界面。
+- 首次任务卡片若 `replyCard` 失败/超时，自动改用顶层 `sendCard` 兜底；v0.20.6 起所有发送/更新由传输层统一重试并带 `uuid` 去重。
+- 说明：引用续聊由独立 CLI 进程续接同一 session 时，它会把消息与回答写入对应 session 记录，重新打开/恢复该会话可见；VS Code Claude 通知卡自 v0.20.3 起投递到 VS Code Claude 原聊天界面（stream-json stdin 注入），终端 Claude 通知卡自 v0.20.4 起经本地跨会话消息通道投递到原终端会话（需设置 `crossSessionInbound: accept`；v0.20.5 起在 TUI 中显示为 `Message from @飞书会话`），终端 Codex 通知卡经 `codex queue` 投递到原终端会话。
 
 **Side question + 长任务完成提醒（v0.19.0）**
 
@@ -58,7 +75,9 @@
 
 **终端任务支持 + terminal-cli 虚拟工作区（v0.15.0）**
 
-- **终端 Claude Code / Codex CLI 也能推送状态**：`scripts/feishu-stop-notify.py` 不再只限 VS Code 扩展（`CLAUDE_CODE_ENTRYPOINT=claude-vscode`），终端里运行的 Claude Code 每轮结束也会发「Claude Code 完成（终端） · 目录」（`FEISHU_BRIDGE_TASK_ID` 的桥任务照旧跳过）；`scripts/feishu-codex-notify.py` 配合 `~/.codex/config.toml` 的 `notify = ["/绝对路径/feishu-codex-notify"]` 在 Codex 终端回合完成时推送「Codex 完成（终端） · 目录」。
+- **终端 Claude Code / Codex CLI / Antigravity CLI 也能推送状态**：`scripts/feishu-stop-notify.py` 不再只限 VS Code 扩展（`CLAUDE_CODE_ENTRYPOINT=claude-vscode`），终端里运行的 Claude Code 每轮结束也会发「Claude Code 完成（终端） · 目录」（`FEISHU_BRIDGE_TASK_ID` 的桥任务照旧跳过）；`scripts/feishu-agent-notify.py`（v0.20.7）作为通用的 **Stop hook** 通知器：`--agent codex` 加到 `~/.codex/hooks.json` 的 `Stop`、`--agent antigravity` 加到 `~/.gemini/config/hooks.json` 的命名 hook `feishu-bridge-notify` 的 `Stop`，从 hook payload 取 `cwd`/`session_id`/`conversationId` 与最终回复（Antigravity 从 `transcriptPath` 的 `PLANNER_RESPONSE` 提取），推送「Codex / Antigravity 完成（终端） · 目录」；`scripts/feishu-codex-notify.py` 配合 `~/.codex/config.toml` 的 `notify` 保留为旧通道，两个脚本用 `~/.local/state/feishu-vscode-bridge/notify-dedup.json` 按 session/turn 去重，不会重复推送。`scripts/install-local.sh` 会链接脚本并幂等写入三家 hook 配置（保留已有 hook，改前备份）。
+- **区分 VS Code 内 Antigravity/Codex 与终端 CLI（v0.20.7 修正）**：`feishu-agent-notify.py` 会按 Antigravity 的 transcript/artifact 路径（`~/.gemini/antigravity/brain` = VS Code 扩展 hub，`~/.gemini/antigravity-cli/brain` = 终端 CLI）或 Codex 祖先进程是否 `app-server` 判断来源：VS Code 来源推送「Antigravity/Codex 完成 · 目录」（`source=vscode`，不更新 terminal-workspace）；终端来源才推送「…（终端）」并更新 `terminal-workspace.json`。桥的 `notificationTargets` 对非 terminal 来源也会跳过绑定 `@terminal-cli` 的群，避免 VS Code 会话消息漏进 terminal-cli 群。
+- **Antigravity CLI 也能作为续聊任务执行（v0.20.7）**：`TaskManager` 新增 `agent=antigravity`（`agy --output-format stream-json --dangerously-skip-permissions -p=...`，续聊带 `--conversation <id>`），`agentParsers` 新增 `parseAntigravityLine` 解析 `init` / `step_update` / `result`，引用 Antigravity 完成通知卡后回退的 headless 任务可以真正定位到原 Antigravity 会话。
 - **终端完成通知也可引用续聊**：Hook 会把 `session_id` + `cwd` 一起发给桥；通知卡片记录为可引用上下文。在任意群**引用这张通知卡片**发文字 → 按该终端会话的工作区、Agent 和 `session_id` 续接执行（Claude `--resume` / Codex `exec resume`），回复卡片发在当前聊天并镜像所有群；引用后 `/status` 查看上下文，`/new` 清除记住的会话。终端会话不是桥托管任务，不能 `/stop`、`/retry`、`/log`（会提示原因）。
 - **`/ws` 新增虚拟工作区 `terminal-cli`**：`/ws` 列表、快捷切换面板里会多一个 `terminal-cli` 工作区，专门处理终端 / 非 VS Code 的 CLI 任务：选中后发的任务在主窗口**以本机终端 CLI 方式**在终端目录执行（不路由到任何 VS Code 窗口/工作区），结果卡片工作区名显示 `terminal-cli`。
   - 目录优先级：设置 `feishuBridge.terminalWorkspace`（支持 `~`）→ 最近一次终端 Claude/Codex Hook 上报的 `cwd`（`data/terminal-workspace.json`，会随最新终端会话自动更新）→ 主目录。
@@ -261,11 +280,8 @@ feishu-bridge --profile studio setup   # 独立的第二个机器人（独立配
    ```json
    { "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "/home/<you>/.claude/hooks/feishu-stop-notify.py" }] }] } }
    ```
-2. Codex CLI：把 `scripts/feishu-codex-notify.py` 链接/复制为 `~/.local/bin/feishu-codex-notify`，然后在 `~/.codex/config.toml` **顶层（第一个 `[table]` 之前）**加：
-   ```toml
-   notify = ["/home/<you>/.local/bin/feishu-codex-notify"]
-   ```
-3. 终端会话结束时通知卡片会推到所有 `/notify on` 的群；**引用这张卡片发文字**即可按原 `session_id` 继续该会话（由桥拉起 `claude --resume` / `codex exec resume`，成为带完整进度与可控制卡片的新任务）；引用 `/status` 查看上下文。
+2. Codex CLI / Antigravity CLI：`scripts/install-local.sh` 会自动链接 `~/.local/bin/feishu-agent-notify` 并运行 `scripts/install-notify-hooks.py`，把 `feishu-agent-notify --agent codex` 写入 `~/.codex/hooks.json` 的 `Stop`、把 `feishu-agent-notify --agent antigravity` 写入 `~/.gemini/config/hooks.json` 命名 hook `feishu-bridge-notify` 的 `Stop`（幂等、保留已有 hook、备份）。Codex hooks 首次变更后：经 `brain switch` 启动会带 `--dangerously-bypass-hook-trust` 直接运行；手动启动如弹出 Hooks review 点一次信任即可。旧通道仍可保留：把 `scripts/feishu-codex-notify.py` 链接为 `~/.local/bin/feishu-codex-notify`，并在 `~/.codex/config.toml` 顶层加 `notify = ["/home/<you>/.local/bin/feishu-codex-notify"]`（与 Stop hook 去重）。
+3. 终端会话结束时通知卡片会推到所有 `/notify on` 的群；**引用这张卡片发文字**时，Claude 会优先直接发进该会话正在运行的原终端会话（VS Code 集成终端 idle 时 `sendText`；其它终端/忙碌时经 Claude Code 本地跨会话消息通道注入，需 `~/.claude/settings.json` 设置 `"crossSessionInbound": "accept"`，`install-local.sh` 会自动备份并写入），Codex 用 `codex queue --thread <id> --message <text>` 排队到原终端会话；找不到仍在运行的原会话或投递失败时回退后台 `claude --resume` / `codex exec resume` / Antigravity `agy --conversation <id>` 任务，不再新开 VS Code 终端。引用 `/status` 查看上下文。
 
 > 设置 `feishuBridge.terminalWorkspace` 可以固定 `terminal-cli` 虚拟工作区的目录；留空则自动跟随最近一次终端 Hook 的 cwd。
 
@@ -328,7 +344,7 @@ feishu-bridge --profile studio setup   # 独立的第二个机器人（独立配
 | `keepSessionHistory` | `true` | 按「飞书会话 + 工作区 + Agent」记住 Claude/Codex 会话 id，后续任务自动 `--resume` 续接上下文 |
 | `transcribeVoice` | `true` | 飞书语音消息本地 faster-whisper 转写后当文字处理 |
 | `notifyFinishMinSeconds` | `10` | 运行超过该秒数的任务在完成/失败时补发顶层完成提醒（`0` = 全部结束任务都提醒） |
-| `deliverQuotedToVsCodeChat` | `true` | 引用 VS Code Claude 完成通知卡时投递到 VS Code Claude 聊天界面（失败自动回退后台任务；仅支持 VS Code Claude） |
+| `deliverQuotedToVsCodeChat` | `true` | 引用完成通知卡时投递：VS Code Claude 卡写入该会话活跃 Claude 聊天进程 stdin 显示在原聊天界面（不开终端）；终端 Claude 卡 idle 的 VS Code 集成终端直接 `sendText`，其它情况经本地跨会话消息通道投递到原终端会话（需 `~/.claude/settings.json` 的 `crossSessionInbound: "accept"`）；终端 Codex 卡用 `codex queue` 投递到原终端会话；找不到原会话/失败自动回退后台任务 |
 | `terminalWorkspace` | `""` | `terminal-cli` 虚拟工作区目录（留空 = 最近终端 Hook 的 cwd → 主目录） |
 
 App Secret 保存在 VS Code **SecretStorage**（`Agent 飞书桥: 配置飞书应用` 写入），不落在 settings.json 里。

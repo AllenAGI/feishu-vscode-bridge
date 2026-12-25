@@ -194,7 +194,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === '--version' || command === '-v') {
-    process.stdout.write('feishu-bridge 0.20.0\n');
+    process.stdout.write('feishu-bridge 0.20.7\n');
     return;
   }
 

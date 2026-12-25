@@ -43,8 +43,9 @@ import type {
 } from './types.ts';
 import { ensureDirSync, firstLine, formatClock, formatDuration, tail, timeAgo, truncate, writeFileAtomicSync } from './util.ts';
 import { normalizeVoiceCommand, transcribeAudioBuffer } from './voice.ts';
+import type { QuotedDeliveryRequest, QuotedDeliveryResult } from './types.ts';
 
-export const BRIDGE_VERSION = '0.20.0';
+export const BRIDGE_VERSION = '0.20.7';
 
 const AGENT_CHOICES = ['claude', 'codex', 'custom'];
 
@@ -59,12 +60,8 @@ export interface BridgeOptions {
   localWindowId?: string;
   /** Execute an agent in another VS Code window that owns the workspace. */
   execRemote?: (windowId: string, request: import('./remoteExec.ts').RemoteExecRequest) => import('./remoteExec.ts').RemoteExecHandle;
-  /** Deliver a quoted follow-up into the workspace's VS Code Claude Code chat UI. */
-  deliverClaudeChat?: (request: {
-    workspace: string;
-    sessionId: string;
-    prompt: string;
-  }) => Promise<{ ok: boolean; error?: string }>;
+  /** Deliver a quoted follow-up into a VS Code chat / terminal session. */
+  deliverClaudeChat?: (request: QuotedDeliveryRequest) => Promise<QuotedDeliveryResult>;
   /** Override local voice transcription (tests). */
   transcribeAudio?: (audio: Buffer) => Promise<string>;
 }
@@ -314,6 +311,8 @@ export class Bridge {
       appSecret: settings.appSecret,
       domain: settings.domain,
       log: (line) => this.log(line),
+      catchUpFile: path.join(this.dataDir, 'last-seen.json'),
+      getCatchUpChatIds: () => this.knownChatIds(),
       onStateChange: (state, detail, error) => {
         if (this.transport !== openapi) return;
         this.setState(state, detail ?? '', error ?? '');
@@ -330,6 +329,30 @@ export class Bridge {
       this.log(`飞书长连接启动失败：${msg}`);
       this.setState('error', '', msg);
     }
+  }
+
+  /** Chat ids known locally (groups + p2p), used to catch up messages missed while offline. */
+  private knownChatIds(): string[] {
+    const ids = new Set<string>();
+    const add = (raw: string | undefined) => {
+      const value = String(raw ?? '').trim();
+      if (!value) return;
+      const chatId = value.includes(':') ? value.split(':')[0] : value;
+      if (chatId) ids.add(chatId);
+    };
+    for (const target of this.notificationTargets()) {
+      if (target.receiveIdType === 'chat_id') add(target.receiveId);
+    }
+    for (const target of this.extraNotifyTargets) {
+      if (target.receiveIdType === 'chat_id') add(target.receiveId);
+    }
+    for (const key of this.chatWorkspace.keys()) add(key);
+    for (const key of this.chatAgent.keys()) add(key);
+    for (const task of this.tasks.tasks) {
+      add(task.chatId);
+      add(task.replyChatId);
+    }
+    return [...ids];
   }
 
   private async stopTransport(): Promise<void> {
@@ -465,7 +488,7 @@ export class Bridge {
    * a duplicate copy. A group target only receives tasks / notifications from
    * the workspace it currently selected via /ws (all agents within that workspace).
    */
-  private notificationTargets(workspacePath?: string): Array<{
+  private notificationTargets(workspacePath?: string, source?: string): Array<{
     receiveId: string;
     receiveIdType: 'open_id' | 'chat_id' | 'user_id' | 'email';
   }> {
@@ -482,6 +505,11 @@ export class Bridge {
     };
     const addGroup = (target: { receiveId: string; receiveIdType: 'open_id' | 'chat_id' | 'user_id' | 'email' }) => {
       if (filterPath && target.receiveIdType === 'chat_id') {
+        // A group bound to the virtual terminal-cli workspace follows the latest terminal cwd;
+        // VS Code-originated notifications must not leak into it even when the paths collide.
+        if (source && source !== 'terminal' && this.boundWorkspaceForChat(target.receiveId) === TERMINAL_WORKSPACE_KEY) {
+          return;
+        }
         const bound = this.workspacePathForChatBinding(target.receiveId);
         if (!bound || path.resolve(bound) !== filterPath) return;
       }
@@ -542,7 +570,7 @@ export class Bridge {
       ? (this.resolveWorkspacePath(rawWorkspace) ?? (path.isAbsolute(rawWorkspace) ? path.resolve(rawWorkspace) : undefined))
       : undefined;
     const configured = this.notificationTargets();
-    const targets = input.target ? [input.target] : this.notificationTargets(workspacePath);
+    const targets = input.target ? [input.target] : this.notificationTargets(workspacePath, input.source);
     if (!input.target && !configured.length) {
       throw new ApiError(400, '没有默认的飞书接收者：请配置 feishuBridge.defaultReceiveId 或 allowedOpenIds。');
     }
@@ -651,20 +679,11 @@ export class Bridge {
       level: task.status === 'succeeded' ? 'success' : 'error',
     });
     for (const target of targets) {
-      let lastError: unknown;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          await transport.sendCard(target, card);
-          lastError = undefined;
-          break;
-        } catch (error) {
-          lastError = error;
-          if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 1200));
-        }
-      }
-      if (lastError) {
+      try {
+        await transport.sendCard(target, card);
+      } catch (error) {
         this.log(
-          `发送任务 #${task.id} 完成提醒到 ${target.receiveIdType}:${target.receiveId} 失败：${lastError instanceof Error ? lastError.message : String(lastError)}`,
+          `发送任务 #${task.id} 完成提醒到 ${target.receiveIdType}:${target.receiveId} 失败：${error instanceof Error ? error.message : String(error)}`,
         );
       }
     }
@@ -813,23 +832,14 @@ export class Bridge {
     if (!ids.length) return;
     const settings = this.opts.getSettings();
     const card = this.renderTaskCard(task, { maxResultChars: settings.maxResultChars });
-    const final = task.status === 'succeeded' || task.status === 'failed' || task.status === 'stopped';
     for (const messageId of ids) {
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          await transport.patchCard(messageId, card);
-          this.cardLastUpdate.set(taskId, Date.now());
-          break;
-        } catch (error) {
-          if (attempt === 0 && final) {
-            await new Promise((resolve) => setTimeout(resolve, 1200));
-            continue;
-          }
-          this.log(
-            `更新任务 #${taskId} 卡片 ${messageId} 失败：${error instanceof Error ? error.message : String(error)}`,
-          );
-          break;
-        }
+      try {
+        await transport.patchCard(messageId, card);
+        this.cardLastUpdate.set(taskId, Date.now());
+      } catch (error) {
+        this.log(
+          `更新任务 #${taskId} 卡片 ${messageId} 失败：${error instanceof Error ? error.message : String(error)}`,
+        );
       }
     }
   }
@@ -1237,11 +1247,23 @@ export class Bridge {
     });
   }
 
+  /** Whether this quoted context (VS Code or terminal completion card) can be delivered into a live session. */
+  private canDeliverQuotedContext(ctx: QuotedContext): boolean {
+    if (!ctx.sessionId || !ctx.agent) return false;
+    const agent = ctx.agent.toLowerCase();
+    if (ctx.source === 'vscode') return agent === 'claude';
+    if (ctx.source === 'terminal') return agent === 'claude' || agent === 'codex';
+    return false;
+  }
+
   /**
-   * Quoting a VS Code Claude completion card: instead of resuming the session in
-   * a headless CLI process (which the already-open VS Code chat UI never shows),
-   * ask the owning VS Code window to open that session in the Claude Code chat
-   * with the prompt as initial message.
+   * Quoting a VS Code / terminal completion card: instead of resuming the session
+   * in a headless CLI process (which the open VS Code chat / terminal never shows),
+   * ask the owning VS Code window to deliver into the corresponding session:
+   * - VS Code Claude card -> Claude Code terminal via the extension command
+   * - terminal Claude card -> type directly into the running terminal when that
+   *   terminal is a VS Code integrated terminal, else open a resumed terminal
+   * - terminal Codex card -> open a VS Code terminal with `codex resume`
    */
   private async tryDeliverQuotedContextToVsCodeChat(
     ctx: QuotedContext,
@@ -1250,40 +1272,72 @@ export class Bridge {
   ): Promise<boolean> {
     const settings = this.opts.getSettings();
     if (settings.deliverQuotedToVsCodeChat === false) return false;
-    if (ctx.source !== 'vscode' || ctx.agent !== 'claude' || !ctx.sessionId) return false;
+    if (!this.canDeliverQuotedContext(ctx)) return false;
     const deliver = this.opts.deliverClaudeChat;
     if (!deliver) return false;
     const ws = this.opts.getWorkspaces().find((w) => path.resolve(w.path) === path.resolve(ctx.workspace));
     const wsLabel = ws?.name ?? path.basename(ctx.workspace);
-    let result: { ok: boolean; error?: string };
+    const terminalSource = ctx.source === 'terminal';
+    const agentLabel = ctx.agent.toLowerCase() === 'codex' ? 'Codex' : 'Claude Code';
+    let result: QuotedDeliveryResult;
     try {
-      result = await deliver({ workspace: ctx.workspace, sessionId: ctx.sessionId, prompt });
+      result = await deliver({
+        workspace: ctx.workspace,
+        sessionId: ctx.sessionId!,
+        prompt,
+        agent: ctx.agent,
+        source: ctx.source,
+      });
     } catch (error) {
       result = { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
     if (!result.ok) {
       const reason = truncate(result.error || '未知错误', 300);
-      this.log(`投递引用消息到 VS Code Claude 聊天失败：${reason}；回退为后台任务`);
+      this.log(
+        terminalSource
+          ? `投递引用消息到终端会话失败：${reason}；回退为后台任务`
+          : `投递引用消息到 VS Code Claude 聊天失败：${reason}；回退为后台任务`,
+      );
       await this.reply(
         msg,
         textCard(
-          '⚠️ VS Code 聊天投递失败，改走后台任务',
-          `无法把消息投递到 **${wsLabel}** 的 VS Code Claude 聊天：${reason}\n\n将按原方式在后台续接会话执行，结果显示在这里的任务卡片。`,
+          terminalSource ? '⚠️ 终端会话投递失败，改走后台任务' : '⚠️ VS Code 聊天投递失败，改走后台任务',
+          terminalSource
+            ? `无法把消息投递到 **${wsLabel}** 的 ${agentLabel} 终端会话：${reason}\n\n将按原方式在后台续接会话执行，结果显示在这里的任务卡片。`
+            : `无法把消息投递到 **${wsLabel}** 的 VS Code Claude 聊天：${reason}\n\n将按原方式在后台续接会话执行，结果显示在这里的任务卡片。`,
           'orange',
         ),
       );
       return false;
     }
+    const sessionShort = ctx.sessionId!.slice(0, 8);
+    if (terminalSource) {
+      this.log(
+        `引用消息已投递到 ${agentLabel} 终端会话（${result.mode === 'terminal-input' ? '原终端会话' : '恢复终端'}）：工作区 ${wsLabel} · 会话 ${sessionShort}… · 问题：${truncate(prompt, 120)}`,
+      );
+      const body =
+        result.mode === 'terminal-input'
+          ? `已在 **${wsLabel}** 正在运行的终端 ${agentLabel} 会话（\`${sessionShort}…\`）中投递这条消息，原终端会话会接收并继续对话。\n\n` +
+            `**消息**：${truncate(prompt, 500)}\n\n` +
+            '_本轮结束后 Stop Hook 会把结果通知推回飞书通知群。_'
+          : `已在 **${wsLabel}** 的 VS Code 集成终端中恢复 ${agentLabel} 会话（\`${sessionShort}…\`）并发送这条消息，\n` +
+            `可直接在终端里的会话查看并交互。\n\n` +
+            `**消息**：${truncate(prompt, 500)}\n\n` +
+            '_本轮结束后 Stop Hook 会把结果通知推回飞书通知群。_';
+      await this.reply(msg, textCard('💻 已投递到终端会话', body, 'green'));
+      return true;
+    }
     this.log(
-      `引用消息已投递到 VS Code Claude 聊天：工作区 ${wsLabel} · 会话 ${ctx.sessionId.slice(0, 8)}… · 问题：${truncate(prompt, 120)}`,
+      `引用消息已投递到 VS Code Claude 聊天（${result.mode === 'panel-opened' ? '已打开会话' : '现有聊天'}）：工作区 ${wsLabel} · 会话 ${sessionShort}… · 问题：${truncate(prompt, 120)}`,
     );
     await this.reply(
       msg,
       textCard(
         '💻 已投递到 VS Code Claude 聊天',
-        `已把这条消息发送到 **${wsLabel}** 的 VS Code Claude 聊天（会话 \`${ctx.sessionId.slice(0, 8)}…\`），可在 VS Code 聊天界面直接查看并继续交互。\n\n` +
+        `已把这条消息发送到 **${wsLabel}** 的 VS Code Claude 聊天界面（会话 \`${sessionShort}…\`）` +
+          `${result.mode === 'panel-opened' ? '，并已打开该会话' : ''}，可在 VS Code 的 Claude 聊天窗口直接查看并继续交互。\n\n` +
           `**消息**：${truncate(prompt, 500)}\n\n` +
-          '_完成后 Claude Code Stop Hook 仍会把结果通知推回飞书通知群。_',
+          '_本轮结束后 Claude Code Stop Hook 会把结果通知推回飞书通知群。_',
         'green',
       ),
     );

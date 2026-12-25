@@ -4,19 +4,15 @@ import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import * as readline from 'node:readline';
 import { removeRegistration, writeRegistration, type WindowRegistration } from './registry.ts';
-import type { WorkspaceInfo } from './types.ts';
+import type { QuotedDeliveryRequest, QuotedDeliveryResult, WorkspaceInfo } from './types.ts';
 
 export interface WindowAgentOptions {
   homeDir: string;
   windowId: string;
   getWorkspaces: () => WorkspaceInfo[];
   log: (line: string) => void;
-  /** Deliver a prompt into this window's Claude Code chat UI (only when this window owns the workspace). */
-  deliverClaudeChat?: (request: {
-    workspace: string;
-    sessionId: string;
-    prompt: string;
-  }) => Promise<{ ok: boolean; error?: string }>;
+  /** Deliver a quoted prompt into this window's Claude Code chat / terminal session. */
+  deliverClaudeChat?: (request: QuotedDeliveryRequest) => Promise<QuotedDeliveryResult>;
 }
 
 interface RunningChild {
@@ -166,6 +162,8 @@ export class WindowAgent {
     const workspace = typeof body?.workspace === 'string' ? body.workspace.trim() : '';
     const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
     const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+    const agent = typeof body?.agent === 'string' && body.agent.trim() ? body.agent.trim() : 'claude';
+    const source = typeof body?.source === 'string' && body.source.trim() ? body.source.trim() : undefined;
     if (!workspace || !sessionId || !prompt) {
       sendJson(res, 400, { ok: false, error: '参数不完整：需要 workspace、sessionId、prompt' });
       return;
@@ -175,8 +173,8 @@ export class WindowAgent {
       return;
     }
     try {
-      const result = await this.opts.deliverClaudeChat({ workspace, sessionId, prompt });
-      sendJson(res, 200, { ok: !!result?.ok, error: result?.error });
+      const result = await this.opts.deliverClaudeChat({ workspace, sessionId, prompt, agent, source });
+      sendJson(res, 200, { ok: !!result?.ok, error: result?.error, mode: result?.mode });
     } catch (error) {
       sendJson(res, 200, { ok: false, error: error instanceof Error ? error.message : String(error) });
     }

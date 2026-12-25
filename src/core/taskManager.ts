@@ -299,6 +299,18 @@ export class TaskManager extends EventEmitter {
             '--',
             '{prompt}',
           ];
+    } else if (agent === 'antigravity') {
+      command = 'agy';
+      template = resumeSessionId
+        ? [
+            '--output-format',
+            'stream-json',
+            '--dangerously-skip-permissions',
+            '--conversation',
+            resumeSessionId,
+            '-p={prompt}',
+          ]
+        : ['--output-format', 'stream-json', '--dangerously-skip-permissions', '-p={prompt}'];
     } else {
       command = settings.customCommand || 'claude';
       template = Array.isArray(settings.customArgs) && settings.customArgs.length ? settings.customArgs : ['-p', '{prompt}'];
@@ -828,6 +840,9 @@ export class TaskManager extends EventEmitter {
       } else if (parent.agent === 'codex') {
         command = 'codex';
         args = ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only', '-c', 'approval_policy=never', '--', prompt];
+      } else if (parent.agent === 'antigravity') {
+        command = 'agy';
+        args = ['--output-format', 'stream-json', '--mode', 'plan', `-p=${prompt}`];
       } else {
         const template =
           Array.isArray(settings.customArgs) && settings.customArgs.length ? settings.customArgs : ['-p', '{prompt}'];

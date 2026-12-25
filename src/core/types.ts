@@ -155,6 +155,24 @@ export interface TaskInput {
   resumeSessionId?: string;
 }
 
+/** Request to deliver a quoted follow-up into a VS Code chat / terminal session. */
+export interface QuotedDeliveryRequest {
+  workspace: string;
+  sessionId: string;
+  prompt: string;
+  /** Agent owning the session: claude / codex. */
+  agent: string;
+  /** Origin of the quoted notification: vscode / terminal. */
+  source?: string;
+}
+
+export interface QuotedDeliveryResult {
+  ok: boolean;
+  error?: string;
+  /** panel-input/panel-opened: VS Code Claude chat UI; terminal-input/terminal-opened: integrated/resumed terminal. */
+  mode?: 'panel-input' | 'panel-opened' | 'terminal-input' | 'terminal-opened';
+}
+
 export interface NotifyInput {
   title: string;
   body?: string;

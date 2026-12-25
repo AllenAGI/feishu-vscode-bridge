@@ -1,16 +1,13 @@
 import type { WindowRegistration } from './registry.ts';
+import type { QuotedDeliveryRequest } from './types.ts';
 
-export interface ClaudeChatRequest {
-  workspace: string;
-  sessionId: string;
-  prompt: string;
-}
+export type ClaudeChatRequest = QuotedDeliveryRequest;
 
 /** Ask another VS Code window to deliver a prompt into its Claude Code chat UI. */
 export async function invokeClaudeChatOnWindow(
   reg: WindowRegistration,
   req: ClaudeChatRequest,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; mode?: import('./types.ts').QuotedDeliveryResult['mode'] }> {
   try {
     const response = await fetch(`http://127.0.0.1:${reg.port}/claude-chat`, {
       method: 'POST',
@@ -32,7 +29,11 @@ export async function invokeClaudeChatOnWindow(
       };
     }
     if (!data || typeof data !== 'object') return { ok: false, error: '执行窗口返回无效响应' };
-    return { ok: !!data.ok, error: typeof data.error === 'string' ? data.error : undefined };
+    const mode =
+      data.mode === 'panel-input' || data.mode === 'panel-opened' || data.mode === 'terminal-input' || data.mode === 'terminal-opened'
+        ? data.mode
+        : undefined;
+    return { ok: !!data.ok, error: typeof data.error === 'string' ? data.error : undefined, mode };
   } catch (error) {
     return {
       ok: false,

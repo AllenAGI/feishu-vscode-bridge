@@ -81,6 +81,32 @@ def install_claude(home: Path, dry_run: bool) -> str:
     return "installed"
 
 
+def install_claude_ask(home: Path, dry_run: bool) -> str:
+    settings = home / ".claude" / "settings.json"
+    script = home / ".claude" / "hooks" / "feishu-ask-hook.py"
+    if not script.exists():
+        return f"skipped ({script} missing)"
+    data = load_json(settings)
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError(f"{settings}: hooks must be an object")
+    entries = hooks.get("PreToolUse")
+    if has_command(entries, "feishu-ask-hook.py"):
+        return "present"
+    if dry_run:
+        return "would-install"
+    backup(settings)
+    if not isinstance(entries, list):
+        entries = []
+        hooks["PreToolUse"] = entries
+    entries.append({
+        "matcher": "AskUserQuestion",
+        "hooks": [{"type": "command", "command": str(script), "timeout": 240}],
+    })
+    write_json(settings, data)
+    return "installed"
+
+
 def install_codex(home: Path, notify_bin: Path, dry_run: bool) -> str:
     cfg = home / ".codex" / "hooks.json"
     if not cfg.parent.is_dir():
@@ -146,6 +172,7 @@ def main(argv=None) -> int:
     result = {}
     for agent, fn in (
         ("claude", lambda: install_claude(home, args.dry_run)),
+        ("claudeAskHook", lambda: install_claude_ask(home, args.dry_run)),
         ("codex", lambda: install_codex(home, notify_bin, args.dry_run)),
         ("antigravity", lambda: install_antigravity(home, notify_bin, args.dry_run)),
     ):

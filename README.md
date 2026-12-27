@@ -3,7 +3,7 @@
 飞书 ↔ VS Code 双向通信扩展：**在飞书里给机器人发一段文字，就能把 Agent 任务派发到 VS Code 当前工作区运行；任务进度、结果、错误实时回传到同一张飞书卡片**。也可以从 VS Code 或命令行把状态提醒推送到飞书。
 
 - 扩展 ID：`allen-local.agent-feishu-bridge`（VS Code 侧边栏「飞书桥」）
-- 命令行工具：`feishu-bridge`
+- 命令行工具：`feishu-bridge`（`status` / `task` / `notify` / `ask` / `ask-status` / `list` / `log` / `stop` / `retry` / `doctor` / `setup`）
 - 本地数据目录：`~/.feishu-vscode-bridge/`（`tasks.json`、`logs/`、`bridge.log`、`runtime.json`）
 
 ## 功能
@@ -13,8 +13,63 @@
 - 私聊机器人直接发一段文字 = 派发一个 Agent 任务（默认 Claude Code，可切 Codex 或自定义命令）。
 - 任务卡片实时更新：⏳ 排队中 → 🟡 运行中（当前进度、已运行时长）→ ✅ 完成（结果摘要）/ ❌ 失败（错误）/ ⏹ 已停止。
 - 卡片按钮：`停止`、`重试`、`查看日志`、`返回任务`。
-- 聊天命令：`/help`、`/status`、`/ws`（切换工作区）、`/agent`（切换 Agent）、`/list`、`/log`、`/stop`、`/retry`、`/id`。
+- 聊天命令：`/help`、`/status`、`/ws`（切换工作区）、`/agent`（切换 Agent）、`/list`、`/log`（完整日志）、`/diff`、`/doctor`、`/stop`、`/retry`、`/id`。
 - 只接受 `allowedOpenIds` 里的用户；陌生人发消息会收到带自己 `open_id` 的授权提示，不会执行任何操作。
+
+**本机网页与视频从飞书打开（v0.25.0）**
+
+- **本机文件/视频网关**：`data/mobile-lan.json` 新增 `files` 配置（当前配置：`externalPort: 18793`、`prefix: "/_files/"`、`roots: ["~/videos"]`）。`scripts/mobile-lan-proxy.mjs` 在已映射的 `18793` 端口上拦截 `/_files/...`，直接流式提供白名单目录里的文件（支持 `HEAD`、`Range` 206 分段播放、`Content-Type`/`inline`、中文/空格路径编码；禁止目录列举与路径穿越，白名单外一律 404）；复用现有 Windows portproxy/防火墙，无需新增端口转发。
+- **自动改写**：任务卡片结果/错误/进度、`/log` 日志文本、完成提醒、`notify` 通知正文、Hook 完成通知（Claude/Codex/Antigravity，含旧桥热生效）里的 `file:///...` 链接与指向白名单目录的 Markdown 绝对路径，会改写为 `http://<LAN host>:18793/_files/<相对路径>`；白名单外路径保持原样。既有 `ports` 映射的 `http://127.0.0.1:<port>/...` 网页链接继续改写为 `http://<host>:<外端口>/...`。
+- 当前示例：`film.mp4` → `http://192.168.1.5:18793/_files/studio5-CW3Rrm/director/53bdc6b946eda5/film.mp4`；新增根目录只需在 `mobile-lan.json` 的 `files.roots` 里加路径并重载代理服务（`systemctl --user restart feishu-bridge-mobile-proxy`）。
+- 说明：Hook 脚本位于热生效层，已有的完成通知链路立即生效；任务卡片/日志的改写与 v0.23+ daemon 模式随重载后的新扩展生效。
+
+**Agent 需要你决策时推送可点选择卡片（v0.26.0）**
+
+- **给 Agent 的决策选项 = 飞书可点选择卡片**：新增本地 API `POST /ask`、`GET /ask/:id`、`GET /asks`、`POST /ask/:id/cancel` 与 CLI `feishu-bridge ask "<问题>" --option "选项1" --option "选项2"`。卡片显示问题、补充说明（`--detail` / `--body`）和每个选项（`--option "标签|说明"`，最多 8 个）；点击按钮会走现有卡片回调 `card.action.trigger`（`act: "ask"`），桥校验 `allowedOpenIds` 后把选择结果写回等待中的请求，并把卡片原地更新为「✅ 已选择 / ⌛ 已过期 / 🚫 已取消」（镜像到多个目标群的卡片副本也会同步更新）。等待超时默认 540 秒（`--timeout` 1–1800 秒，超时 CLI 退出码 3、取消退出码 4）；`--no-wait` 只发卡片返回选择 ID，`ask-status <选择ID>` 查询状态；`--workspace` 默认取 `FEISHU_BRIDGE_WORKSPACE` 或当前目录，任务内调用（带 `FEISHU_BRIDGE_TASK_ID`）会同时投到该任务所在聊天；也可用 `--target oc_xxx|ou_xxx` 指定聊天。选择记录持久化在 `data/asks.json`，重启后未完成的旧选择标记为过期。
+- **Claude Code 的 AskUserQuestion 自动转到飞书**：新增 PreToolUse Hook `scripts/feishu-ask-hook.py`（`install-local.sh` 会复制到 `~/.claude/hooks/` 并幂等写入 `~/.claude/settings.json` 的 `PreToolUse` matcher `AskUserQuestion`，保留已有 hook 并备份）。当 Claude Code 在 VS Code 聊天或终端里要问你问题（带选项的 `AskUserQuestion`）时，Hook 调用 `feishu-bridge ask` 把问题与选项推成飞书选择卡片并等待点击；用户点选后返回 `permissionDecision: deny` + `permissionDecisionReason`（含所选选项），模型据此直接继续，不再停在本地选择框上。等待默认 180 秒（可用 `FEISHU_ASK_HOOK_TIMEOUT` 调整）；超时/桥不可用/多选问题会自动静默回退到本地 AskUserQuestion 界面。
+- **其他 Agent（Codex / Antigravity / 自定义）**：在需要用户决策时运行 `feishu-bridge ask`（Bash/Shell 工具建议把超时设为 600000ms），命令会阻塞到用户点选并把所选标签打印到 stdout（`用户已在飞书选择：…`）；也可用 `--json` 获取原始结果。
+- 说明：卡片按钮回调复用现有长连接事件；`ask` 的 Web/API 逻辑在 daemon / 扩展核心中，v0.26.0 装入后执行核心热重启即生效（Hook / CLI 本身即刻生效）。`/doctor` 新增待选择卡片统计，`/help` 增加提示。
+
+**会话来源标注：新建还是续接（v0.24.0）**
+
+- 飞书桥发出的任务卡（排队/运行/完成/失败）、日志卡、任务完成提醒、引用任务续聊路由卡和引用通知投递确认卡，都会明确标注 **🆕 新建会话** 或 **♻️ 续接会话 `xxxxxxxx…`（未新建会话）**。
+- 任务在真正启动时会按当前会话记忆重新判定一次，所以排队期间前面任务刚建立的会话也会被后续任务续接，卡片随之更新为「续接会话」。
+- 引用 VS Code Claude / Antigravity 或终端 Claude / Codex 完成通知卡的直接投递确认固定显示「♻️ 续接会话 `xxxxxxxx…`（未新建会话）」，表示消息进入了原会话，而不是新开了一个会话。
+- 任务日志开头也会写入 `会话：新建会话（没有可续接的历史会话）` 或 `会话：续接已有会话 <id>（未新建会话）`；`/tasks` HTTP API 的摘要新增 `sessionMode`（`new` / `resume`）、`sessionId`、`resumedSessionId` 字段。
+
+**独立执行核心（daemon / sidecar，v0.23.0）**
+
+- 飞书长连接、任务队列、HTTP API、通知/去重/日志解码等核心逻辑已迁移到独立进程 `dist/daemon.js`（`~/.vscode-server/extensions/.../dist/daemon.js`），由 VS Code 扩展按需拉起（`feishuBridge.useDaemon`，默认开启；核心不可用时自动回退内嵌模式）。`runtime.json` 会带 `"daemon": true`，`CLI` / Hook / `/doctor` 等透明指向该进程。
+- **热更新**：改完 `src/core/*` 或 `src/daemon.ts` 后运行 `npm run build`，扩展会监听到 `dist/daemon.js` 变化，在**没有运行中/排队任务**时自动重启执行核心（无需重载 VS Code；有任务时等空闲后重启，日志会提示）；也可随时运行命令「飞书桥: 重启执行核心（热更新）」或 CLI/状态面板手动重启。只有扩展宿主内的 UI/胶水代码（`src/extension.ts` 等）变化才需要重载窗口。
+- 多窗口：每个 VS Code 窗口仍运行 `WindowAgent` 注册工作区并执行本窗口工作区的任务；守护进程通过 `WindowAgent` 路由/投递引用续聊；虚拟工作区（`terminal-cli` / `extra-workspaces.json`）由 daemon 本机直接执行。
+- 设置同步：扩展把读取到的 `feishuBridge.*` 设置写入 `~/.feishu-vscode-bridge/data/daemon-settings.json`（权限 `0600`）并通过 `POST /admin/settings` 热推送；修改设置/凭证即时生效。旧版内嵌窗口与 daemon 并存时，daemon 会通过 `handoff.request` 让旧主窗口释放连接，避免双连接。
+- 守护进程在没有任何 VS Code 窗口心跳且无活动任务约 60 秒后自动退出（`FEISHU_BRIDGE_DAEMON_IDLE_MS` 可调）。
+
+**完整日志与不重复通知（v0.22.0 / v0.22.1）**
+
+- **日志/结果不截断**：Hook 完成通知不再截断最终回复（原 2600 字符上限已移除）；`/log [任务号]`、`/tasks/<id>/log` 和 `feishu-bridge log <任务号>` 返回完整日志；普通长内容按约 9000 字节自动拆成最多 4 条卡片（带 `（1/N）` 标记），超过约 36 KB 的通知/日志会自动上传为文件消息（如 `task-<id>.log`）并在卡片给出预览，全文不丢；任务结果 `tasks.json` 完整保存不再截到 20000 字符；卡片的 `maxResultChars` 默认从 2500 提高到 6000（超过卡片预算时会提示用 `/log` 看全文）。
+- **不重复发消息**：
+  - 飞书入站事件按持久化的 `recentIds` 去重（重连/窗口重载后补拉不再重复执行同一条消息；容量 1000 条）；
+  - Claude / Codex / Antigravity 完成 Hook 会传 `--turn-key`（同一用户轮次的稳定键：Claude 用户消息 uuid / Antigravity `USER_INPUT` 的 step+时间 / Codex turn_id 或用户消息哈希）；同一个 `turn-key` 的后续通知（如 Antigravity 多步中间结果、重复触发的 Stop）**原地更新已发卡片**而不是再发一条新消息；内容完全相同的重复 Hook 还会在本地短时去重；
+  - **不再重复发任务完成提醒**：任务完成/失败只原地更新任务卡片（卡片已镜像到目标群）；顶层完成提醒仅在某个通知群没有收到任务卡片时才补发（v0.22.1 起），不会再出现「卡片 + 同内容顶层提醒」两条重复消息；
+  - 任务完成提醒每个任务只发一次；所有卡片/文件发送继续带飞书 `uuid` 幂等键与限流重试。
+- **自检与变更预览**：飞书命令 `/doctor`（或 `feishu-bridge doctor`、`GET /doctor`）输出连接状态、本地 API、工作区、Agent CLI 版本、最近失败任务、通知群、日志路径等；`/diff [任务号]` 查看该任务工作区的 `git status --short` / `git diff --stat`。
+- **安全加固**：本地 HTTP API 除 Bearer token 外新增 `Host` 头校验（拒绝非 `127.0.0.1`/`localhost`，防 DNS rebinding）；所有发往飞书的通知/文本卡片/日志文本会脱敏常见密钥（`Bearer`、`sk-*`、`ghp_*`、`xox*`、`AKIA*`、`AIza*`、私钥块、`app_secret=` 等）；Windows 下停止/超时任务用 `taskkill /T /F` 终止整棵进程树；Claude Side question 在父任务有会话时带 `--resume <id> --fork-session`，不污染主上下文。
+
+**任务概述 + 额外虚拟工作区（v0.21.0）**
+
+- **所有回给飞书的任务/通知卡片都带「任务概述」**：任务卡（含日志卡、停止回复、完成提醒）、Side question、引用续聊/投递确认、引用上下文 `/status`、`feishu-bridge notify` 通知卡正文顶部都显示 `**任务概述**：…`，通知卡片标题也会附上一段简短概述；任务卡同时把概述放在标题里，飞书通知预览也能看出是干嘛的。
+- **所有发往飞书的消息在任务描述之前显示会话 id（v0.26.2）**：完成通知（Claude / Codex / Antigravity Hook，含旧桥热生效层）正文在 `**任务概述**` 前加 `**会话**：\`<完整 session_id>\``，卡片标题在任务概述前加 `· 会话 <前 8 位>`；任务卡/日志卡把 `**会话**：…` 行移到 `**任务概述**` 之前并在标题加会话短 id；`/ask` 选择卡片在问题前显示完整会话 id、标题加短 id；`feishu-bridge ask/notify` 未显式传 `--session-id` 时自动读取当前 Agent 环境变量（`CLAUDE_CODE_SESSION_ID` / `CLAUDE_SESSION_ID` / `CODEX_THREAD_ID` / `ANTIGRAVITY_CONVERSATION_ID`）。
+- **引用旧会话卡片自动转到上下文切换后的新会话（v0.26.3）**：当 Claude / Codex / Antigravity 会话因上下文超限（或手动切换）而开了新会话后，再引用**旧会话的完成通知卡片**发消息时，桥会自动找到该旧会话的后继新会话并把消息投递/续接到新会话，不再尝试恢复已失效的旧会话、也不会再被旧会话的上下文超限 Hook 拦下。识别方式：读取新会话开头切换提示里的旧 transcript/session 引用（`接手 … 会话` / `旧会话完整记录`）+ `~/.local/state/agent-brain/switch.json` 的切换时间，支持链式连续切换（旧 → 中 → 最新）；同时更新已保存的引用上下文（记录 `redirectedFrom`），投递确认卡会注明「旧会话 → 新会话」，后续再引用同一张旧卡片也直接走新会话。已经发出的旧卡片无需重新发送，首次引用时实时解析；不依赖重载 VS Code（随 daemon 热重启生效）。
+- **Claude Code / Codex / Antigravity 完成通知提取本轮用户请求**：`feishu-stop-notify.py`、`feishu-agent-notify.py`、`feishu-codex-notify.py` 从 transcript / `input-messages` 提取最后一条真实用户请求作为任务概述，写入正文并传 `--task-summary` 给 `feishu-bridge notify`（旧版桥也能直接从正文看到）；Antigravity 会去掉 `<USER_REQUEST>` / `<ADDITIONAL_METADATA>` 包装，Codex 会跳过注入的 `AGENTS.md` 指令。
+- **固定目录的额外虚拟工作区**：在 `~/.feishu-vscode-bridge/data/extra-workspaces.json` 写入 `["/path", ...]` 或 `[{"name": "显示名", "path": "/目录"}]`（支持 `~`，目录需存在），即可在 `/ws`、`/panel` 列表里多出这些工作区。它们和 `terminal-cli` 一样由主窗口在对应目录本机执行，不需要 VS Code 窗口打开该目录；固定目录用路径作为绑定键，`terminal-cli` 仍使用 `@terminal-cli`。当前已配置 `allen-agent-brain`（`~/workspace/allen-agent-brain`）和 `feishu-bridge`（`~/workspace/feishu-vscode-bridge`）。
+
+**引用 VS Code Antigravity 通知卡投递到原聊天界面（v0.21.1）**
+
+- 在飞书里**引用来源为 VS Code Antigravity 的完成通知卡片**发文字时，桥会把消息直接投递到对应 VS Code 窗口里正在运行的 **Antigravity 聊天面板**：扫描 `~/.gemini/antigravity/daemon/hub_*.json`（按进程 `--add-dir` 匹配工作区，跳过终端 CLI 的 `antigravity-cli`），调用该窗口本地 hub 的 Connect RPC `SendUserCascadeMessage`（与 Antigravity 网页聊天输入框同款接口）。
+- 发送前读取该会话上一轮用户消息的 `userConfig` / `userAgentSpec`（`GetConversationMetadata` + `GetCascadeTrajectorySteps` FULL 逆向分批读取），沿用原会话的模型、planExecute 等配置；拿不到时回退 `GetCascadeModelConfigData` 默认模型。
+- 飞书侧成功回复「💻 已投递到 VS Code Antigravity 聊天」确认卡；找不到 hub/会话或 RPC 失败时回复「⚠️ VS Code 聊天投递失败，改走后台任务」，回退为 headless `agy` 任务并带 `--app_data_dir=antigravity --conversation <id>`（终端 CLI 来源仍用默认 `antigravity-cli` profile），不再出现 `trajectory not found`。
+- 说明：依赖 Antigravity 本地 hub 的 Connect JSON RPC（未公开接口，版本升级可能变化）；hub 只在对应 VS Code 窗口的 Antigravity 面板启动后存在。
 
 **引用 VS Code Claude 通知卡投递到原聊天界面（v0.20.3）**
 
@@ -29,8 +84,8 @@
   - 该通道要求目标 Claude 会话允许自动接收跨会话消息：在 `~/.claude/settings.json` 设置 `"crossSessionInbound": "accept"`（默认是 `hold`，消息会被扣在目标终端等待人工批准；项目 `.claude/settings*.json` 若设为 `hold/refuse` 会覆盖）。`scripts/install-local.sh` 会在备份后自动补上这一项。
 - **引用终端 Codex 完成通知卡**时，使用官方 `codex queue --thread <threadId> --message <prompt>` 把消息直接排队到该终端正在运行的 Codex 会话（不再新开 VS Code 终端执行 `codex resume`）。
 - 飞书侧成功回复「💻 已投递到终端会话」确认卡；原终端会话都已退出/找不到或投递失败时回复「⚠️ 终端会话投递失败，改走后台任务」并回退 headless 续接，不再擅自打开 VS Code 终端或右侧插件栏会话。
-- 说明：VS Code 聊天投递依赖 Claude Code 扩展的会话进程与 stdin 协议（未公开接口），只支持 VS Code Claude；终端 Claude 原会话投递依赖 Claude Code 的本地跨会话消息协议（未公开接口，版本升级可能变化），终端 Codex 投递依赖 `codex queue`（v0.179+）。直接输入 VS Code 集成终端只在该 Claude 会话 `status=idle` 时进行，避免在权限/信任弹窗上误按回车。
-- 支持主窗口和另一个注册的 VS Code 窗口（按通知记录的工作区找到持有该工作区的窗口；终端会话的 cwd 不是任何 VS Code 工作区时由主窗口执行跨会话投递）；仅处理带 `sessionId` 的 `source=vscode,agent=claude` 和 `source=terminal,agent=claude|codex` 引用上下文。
+- 说明：VS Code Claude 聊天投递依赖 Claude Code 扩展的会话进程与 stdin 协议（未公开接口）；VS Code Antigravity 聊天投递依赖 Antigravity 本地 hub 的 Connect RPC（未公开接口）；终端 Claude 原会话投递依赖 Claude Code 的本地跨会话消息协议（未公开接口，版本升级可能变化），终端 Codex 投递依赖 `codex queue`（v0.179+）。直接输入 VS Code 集成终端只在该 Claude 会话 `status=idle` 时进行，避免在权限/信任弹窗上误按回车。
+- 支持主窗口和另一个注册的 VS Code 窗口（按通知记录的工作区找到持有该工作区的窗口；终端会话的 cwd 不是任何 VS Code 工作区时由主窗口执行跨会话投递）；仅处理带 `sessionId` 的 `source=vscode,agent=claude|antigravity` 和 `source=terminal,agent=claude|codex` 引用上下文。
 - 设置 `feishuBridge.deliverQuotedToVsCodeChat` 默认 `true`，设为 `false` 可关闭；目标窗口未打开/未找到聊天进程/投递失败时会回复「⚠️ VS Code 聊天投递失败，改走后台任务」或「⚠️ 终端会话投递失败，改走后台任务」并自动回退原来的 headless 续接，消息不会丢。
 
 **收发可靠性：重试 + 断线补拉（v0.20.6）**
@@ -62,8 +117,14 @@
 - **表格兜底增强**：`sanitizeFeishuMarkdown` 现在兼容单横线分隔符（`| - | - |`）、对齐表头、无表头/截断的管道表格、引用块里的表格；终端 Claude / Codex 完成通知的摘要上限从 1200 提到 2600 字，减少表格被截断成残缺原始 `|` 的情况。Feishu 卡片 markdown 不支持原生表格，仍会转成 `- **列名**：值 · ...` 的可读列表。
 - **手机打开本机网页**：新增 `data/mobile-lan.json` 配置（`{ "host": "192.168.1.5", "ports": { "3978": 13978, "8792": 18792 } }`）；任务卡片的结果/错误/进度、以及 `notify` 通知正文里的 `http://127.0.0.1:PORT/...` / `http://localhost:PORT/...` 会自动改写成 `http://<host>:<映射端口>/...`，保留原路径/参数/markdown 格式，未配置映射的端口保持不变。
   - 手机访问 WSL 里的本地服务时，在 Windows 上配置端口转发（`netsh interface portproxy` 0.0.0.0:外端口 → 127.0.0.1:代理端口）和仅 `LocalSubnet` 的防火墙放行；外端口不要直接转发到只接受 localhost Host/Origin 的服务。
-  - `scripts/mobile-lan-proxy.mjs` 是配套的就近反向代理：监听 `127.0.0.1:(外端口+30000)`（例如 13978→本机代理端口 43978），把 Host/Origin 改写为对应本地端口，把响应里的 `Access-Control-Allow-Origin` 还原成手机页面的 origin，并把 HTML/JSON 里的 `127.0.0.1/localhost:内端口` 改成 `host:外端口`（支持 Allen Studio 这类单文件前端 + 多个本地 API 服务）。用 systemd 用户服务 `feishu-bridge-mobile-proxy.service` 常驻；Windows portproxy 的 `connectport` 填 `外端口+30000`。
+  - `scripts/mobile-lan-proxy.mjs` 是配套的就近反向代理：监听 `127.0.0.1:(外端口+30000)`（例如 13978→本机代理端口 43978），把 Host/Origin 改写为对应本地端口，把响应里的 `Access-Control-Allow-Origin` 还原成手机页面的 origin，并把 HTML/JSON 里的 `127.0.0.1/localhost:内端口` 改成 `host:外端口`（支持 Allen Studio 这类单文件前端 + 多个本地 API 服务），同时提供 v0.25.0 的 `/_files/` 本机视频/文件网关。用 systemd 用户服务 `feishu-bridge-mobile-proxy.service` 常驻；Windows portproxy 的 `connectport` 填 `外端口+30000`。
 - **非通知群提示**：v0.16.1 起在未 `/notify on` 的群切换 `/ws` 时，会提示“本群尚未开启通知：发 `/notify on` 后才会接收 X 工作区的任务提醒”。
+
+**terminal-cli 工作区身份隔离修复（v0.26.1）**
+
+- 任务与通知路由改用稳定的 `workspaceKey`（`@terminal-cli` / 真实工作区路径），不再只按物理路径比较：`terminal-cli` 跟随最新终端 cwd 时可能与某个真实工作区同路径，旧逻辑会让两边互串。
+- 修复后：在 Terminal CLI 群发的任务会归属 `terminal-cli`（本机执行，不再被当成同名目录的 VS Code 工作区/窗口任务），卡片只回到 Terminal CLI 群，不再镜像到 Legbot 等真实工作区群；真实工作区的任务卡片/非终端通知也不会再漏进 Terminal CLI 群。
+- 终端来源的完成通知仍按原规则发到所在工作区群和 `terminal-cli` 群（当终端 cwd 匹配时）；引用续聊、`/ask` 选择卡片同样按稳定 key 定位目标。
 
 **按群工作区隔离通知与交互（v0.16.0；群通知自 v0.18.0 起默认开启，`/notify off` 才关闭）**
 
@@ -163,6 +224,7 @@
 - VS Code 自带任务（`tasks.json` / 终端任务）失败时自动推送飞书（可设为全部通知或关闭）。
 - VS Code 里 Claude Code 扩展聊天每轮结束时，通过 `Stop` Hook（`~/.claude/hooks/feishu-stop-notify.py`，只对 `CLAUDE_CODE_ENTRYPOINT=claude-vscode` 生效，飞书桥自己的任务会跳过）把「Claude Code 完成 · 工作区」+ 本轮回复摘要推到飞书。
 - 命令行 `feishu-bridge notify "<标题>" "<正文>"`：任何脚本、Agent Hook 都能向飞书推送状态提醒。
+- 命令行 `feishu-bridge ask "<问题>" --option "A" --option "B"`：Agent 需要用户决策时推可点选择卡片并等待点选结果；Claude Code 的 `AskUserQuestion` 也由 PreToolUse Hook 自动转到飞书。
 - 群聊通知：在群里发 `/notify on`，该群会收到**其当前 `/ws` 工作区**里所有 Agent / 任务的状态更新卡片和 notify 提醒；有群通知目标时不再私聊副本。`/notify off` 关闭，`/notify` 查看目标列表（含每个群绑定的工作区）。也可以在设置 `feishuBridge.notifyChatIds` 里直接填 chat_id（`oc_...`）。
 - 引用任务卡片 / 任务消息发文字：按该任务的工作区、Agent、会话继续，结果发回对应聊天；引用后 `/stop` `/retry` `/log` `/status` `/new` 控制该任务。
 
@@ -258,6 +320,8 @@ feishu-bridge status                       # 连接 / 工作区 / 任务概况
 feishu-bridge task "整理一下 README 的错别字" --workspace sample-studio --agent claude
 feishu-bridge notify "构建完成" "main 分支 CI 全绿" --level success
 feishu-bridge send "部署提醒" "生产环境已更新到 v1.2.3"
+feishu-bridge ask "选择发布方式？" --option "直接发布|立即上线" --option "先灰度" --workspace sample-studio
+feishu-bridge ask-status ask_xxx
 feishu-bridge list
 feishu-bridge log 12
 feishu-bridge stop 12        # 或 feishu-bridge stop --all
@@ -316,6 +380,7 @@ feishu-bridge --profile studio setup   # 独立的第二个机器人（独立配
 
 - `GET /status`
 - `POST /notify` `{ "title": "...", "body": "...", "level": "info|success|error|warning" }`
+- `POST /ask` `{ "question": "...", "options": ["A", "B"] | [{"label":"A","description":"..."}], "detail": "...", "workspace": "名称或路径", "timeoutSeconds": 540, "wait": true, "target": "oc_xxx" }`、`GET /ask/:id`、`GET /asks`、`POST /ask/:id/cancel`
 - `POST /tasks` `{ "prompt": "...", "workspace": "名称或路径", "agent": "claude|codex|custom", "source": "cli|vscode" }`
 - `GET /tasks`、`GET /tasks/:id`、`GET /tasks/:id/log`
 - `POST /tasks/:id/stop`、`POST /tasks/:id/retry`
@@ -337,15 +402,16 @@ feishu-bridge --profile studio setup   # 独立的第二个机器人（独立配
 | `maxConcurrentTasks` | `1` | 同时运行任务数，超出排队 |
 | `taskTimeoutMinutes` | `60` | 单任务超时（分钟），超时终止进程组 |
 | `progressIntervalSeconds` | `5` | 运行中刷新飞书卡片的最小间隔（防限流） |
-| `maxResultChars` | `2500` | 卡片结果摘要最大字符数（完整结果在日志里） |
+| `maxResultChars` | `6000` | 卡片结果展示最大字符数（卡片约 30KB 上限；超过时提示用 `/log` 看全文，日志/通知分条或文件发送不截断） |
 | `allowGroupChats` | `false` | 是否允许群聊 @机器人 |
 | `apiPort` | `17766` | 本地 CLI API 端口 |
 | `notifyVsCodeTaskEvents` | `failures` | VS Code 自带任务：`off` / `failures` / `all` |
 | `keepSessionHistory` | `true` | 按「飞书会话 + 工作区 + Agent」记住 Claude/Codex 会话 id，后续任务自动 `--resume` 续接上下文 |
 | `transcribeVoice` | `true` | 飞书语音消息本地 faster-whisper 转写后当文字处理 |
-| `notifyFinishMinSeconds` | `10` | 运行超过该秒数的任务在完成/失败时补发顶层完成提醒（`0` = 全部结束任务都提醒） |
+| `notifyFinishMinSeconds` | `10` | 仅当某个通知群**没有收到**任务卡片时，运行超过该秒数的任务在完成/失败时补发顶层完成提醒（任务卡片已到达的群不再重复发同内容消息；`0` = 全部结束任务都检查） |
 | `deliverQuotedToVsCodeChat` | `true` | 引用完成通知卡时投递：VS Code Claude 卡写入该会话活跃 Claude 聊天进程 stdin 显示在原聊天界面（不开终端）；终端 Claude 卡 idle 的 VS Code 集成终端直接 `sendText`，其它情况经本地跨会话消息通道投递到原终端会话（需 `~/.claude/settings.json` 的 `crossSessionInbound: "accept"`）；终端 Codex 卡用 `codex queue` 投递到原终端会话；找不到原会话/失败自动回退后台任务 |
 | `terminalWorkspace` | `""` | `terminal-cli` 虚拟工作区目录（留空 = 最近终端 Hook 的 cwd → 主目录） |
+| `useDaemon` | `true` | 使用独立执行核心（daemon/sidecar）托管核心逻辑，支持热更新；不可用时自动回退内嵌模式。切换需重载窗口 |
 
 App Secret 保存在 VS Code **SecretStorage**（`Agent 飞书桥: 配置飞书应用` 写入），不落在 settings.json 里。
 
@@ -375,7 +441,7 @@ App Secret 保存在 VS Code **SecretStorage**（`Agent 飞书桥: 配置飞书�
 npm install
 npm run build        # esbuild 打包 dist/extension.js 和 dist/cli.js
 npm run typecheck    # tsc --noEmit
-npm test             # 15 个测试：解析器、TaskManager、Bridge + MockTransport、HTTP API、CLI
+npm test             # 80 个测试：解析器、TaskManager、Bridge + MockTransport、HTTP API、CLI、Hook 去重/长日志、ask 选择卡片、daemon 独立核心/热重启/窗口路由
 npm run package      # 生成 agent-feishu-bridge-<版本>.vsix
 bash scripts/install-local.sh   # 构建 + 打包 + 安装进 WSL 的 VS Code Server，并链接 feishu-bridge 到 ~/.local/bin
 ```

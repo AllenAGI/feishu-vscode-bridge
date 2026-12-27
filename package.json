@@ -2,7 +2,7 @@
   "name": "agent-feishu-bridge",
   "displayName": "Agent 飞书桥 (Feishu Bridge)",
   "description": "飞书 ↔ VS Code 双向通信：在飞书里派发 Agent 任务到 VS Code 工作区并实时回传状态；在 VS Code / 命令行把状态提醒推送到飞书。",
-  "version": "0.20.7",
+  "version": "0.26.3",
   "publisher": "allen-local",
   "license": "MIT",
   "engines": {
@@ -100,6 +100,11 @@
         "title": "重试任务",
         "category": "飞书桥",
         "icon": "$(debug-restart)"
+      },
+      {
+        "command": "agentFeishuBridge.restartDaemon",
+        "title": "飞书桥: 重启执行核心（热更新）",
+        "category": "飞书桥"
       }
     ],
     "viewsContainers": {
@@ -278,9 +283,9 @@
         },
         "feishuBridge.maxResultChars": {
           "type": "number",
-          "default": 2500,
+          "default": 6000,
           "minimum": 200,
-          "description": "飞书卡片里展示的结果摘要最大字符数（完整输出保存在任务日志里）"
+          "description": "飞书卡片里展示的结果最大字符数（卡片上限约 30KB；完整结果与日志会通过 /log 分条或文件发送，不截断）"
         },
         "feishuBridge.allowGroupChats": {
           "type": "boolean",
@@ -352,6 +357,11 @@
           "type": "string",
           "default": "",
           "description": "虚拟工作区 terminal-cli 的本地目录（支持 ~）。用于处理终端 / 非 VS Code 的 CLI 任务：/ws terminal-cli 或面板选 terminal-cli 后，任务会在主窗口以本机 CLI 方式在该目录运行，而不是路由到某个 VS Code 工作区。留空时使用最近一次终端 Claude Code / Codex 会话所在目录，再没有就用主目录。"
+        },
+        "feishuBridge.useDaemon": {
+          "type": "boolean",
+          "default": true,
+          "description": "使用独立执行核心（daemon/sidecar）托管飞书连接、任务队列与 HTTP API：可在不重载 VS Code 的情况下热重启核心（改动扩展宿主 UI/胶水代码除外）；核心不可用时自动回退内嵌模式。切换本项需重载窗口。"
         }
       }
     }

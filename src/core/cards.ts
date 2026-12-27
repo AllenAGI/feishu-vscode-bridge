@@ -1,5 +1,5 @@
-import type { SendTarget, Task, TaskStatus, WorkspaceInfo } from './types.ts';
-import { formatClock, formatDuration, firstLine, truncate } from './util.ts';
+import type { AskOption, AskSelected, AskStatus, SendTarget, Task, TaskStatus, WorkspaceInfo } from './types.ts';
+import { byteLength, formatClock, formatDuration, firstLine, redactSecrets, taskOverview, truncate } from './util.ts';
 
 export type CardTemplate = 'blue' | 'wathet' | 'green' | 'yellow' | 'orange' | 'red' | 'grey' | 'purple' | 'indigo';
 
@@ -22,6 +22,21 @@ export function statusMeta(status: TaskStatus): { emoji: string; label: string; 
 
 export function statusEmoji(status: TaskStatus): string {
   return statusMeta(status).emoji;
+}
+
+/** Human-readable new/resumed session indicator for task cards and alerts. */
+export function sessionModeLabel(task: Task): string {
+  const prior = task.resumedSessionId || task.resumeSessionId;
+  if (task.sessionMode === 'resume' || (!task.sessionMode && prior)) {
+    const id = (prior || task.sessionId || '').slice(0, 8);
+    return `♻️ 续接会话${id ? ` \`${id}…\`` : ''}（未新建会话）`;
+  }
+  if (task.sessionMode === 'new') {
+    const id = task.sessionId ? ` \`${task.sessionId.slice(0, 8)}…\`` : '';
+    return `🆕 新建会话${id}`;
+  }
+  if (task.sessionId) return `会话 \`${task.sessionId.slice(0, 8)}…\`（未记录是否新建）`;
+  return '⏳ 启动时确定（新建或续接）';
 }
 
 function baseCard(template: CardTemplate, title: string, elements: object[]): object {
@@ -286,21 +301,50 @@ export interface TaskCardOptions {
   /** Render the expanded log view instead of the compact status view. */
   logView?: boolean;
   logText?: string;
+  /** e.g. `第 2/5 段` shown in the log view header. */
+  partLabel?: string;
+  /** Extra markdown rendered below the log code block (e.g. file-attachment note). */
+  note?: string;
   queuedAhead?: number;
 }
 
+/** Keep as much result text as fits the Feishu card byte budget without cutting mid-character. */
+function fitCardText(text: string, maxChars: number, maxBytes = 16000): { text: string; truncated: boolean } {
+  const str = String(text ?? '');
+  if (str.length <= maxChars && byteLength(str) <= maxBytes) return { text: str, truncated: false };
+  let cut = Math.min(maxChars, str.length);
+  while (cut > 0 && byteLength(str.slice(0, cut)) > maxBytes) {
+    cut = Math.floor(cut * 0.8);
+  }
+  if (cut > 1 && /[\uD800-\uDBFF]/.test(str[cut - 1])) cut -= 1;
+  return { text: str.slice(0, Math.max(0, cut)), truncated: true };
+}
+
 export function taskCard(task: Task, opts: TaskCardOptions = {}): object {
-  const maxResultChars = opts.maxResultChars ?? 2500;
+  const maxResultChars = opts.maxResultChars ?? 6000;
   const meta = statusMeta(task.status);
   const durationEnd = task.endedAt ?? Date.now();
   const duration = task.startedAt ? formatDuration(durationEnd - task.startedAt) : '-';
 
+  const overview = taskOverview(task.prompt, 600);
+  const shortOverview = taskOverview(task.prompt, 36);
+  const sessionLabel = sessionModeLabel(task);
+  const sessionTitleId = task.sessionId ? task.sessionId.slice(0, 8) : '';
+
   if (opts.logView) {
-    const logText = truncate(opts.logText ?? '（暂无日志）', 3500).replace(/```/g, '`\u200b``');
-    return baseCard('wathet', `📜 任务 #${task.id} 日志`, [
+    const logText = redactSecrets(opts.logText ?? '（暂无日志）').replace(/```/g, '`\u200b``');
+    return baseCard(
+      'wathet',
+      `📜 任务 #${task.id} 日志${shortOverview ? ` · ${shortOverview}` : ''}${opts.partLabel ? ` · ${opts.partLabel}` : ''}`,
+      [
       {
         tag: 'markdown',
-        content: `**${meta.emoji} ${meta.label}** · ${task.workspaceName} · ${task.agent}\n\`\`\`\n${logText}\n\`\`\``,
+        content:
+          `**会话**：${sessionLabel}\n\n` +
+          `**任务概述**：${overview}\n\n` +
+          `**${meta.emoji} ${meta.label}** · ${task.workspaceName} · ${task.agent}\n` +
+          `\`\`\`\n${logText}\n\`\`\`` +
+          (opts.note ? `\n\n${opts.note}` : ''),
       },
       actionRow([
         { text: '返回任务', type: 'primary', act: 'status', taskId: task.id },
@@ -308,11 +352,13 @@ export function taskCard(task: Task, opts: TaskCardOptions = {}): object {
           ? [{ text: '停止任务', type: 'danger' as const, act: 'stop', taskId: task.id }]
           : [{ text: '重试', act: 'retry', taskId: task.id }]),
       ]),
-    ]);
+      ],
+    );
   }
 
   const lines: string[] = [];
-  lines.push(`**任务**：${truncate(task.prompt.replace(/\s+/g, ' ').trim(), 600)}`);
+  lines.push(`**会话**：${sessionLabel}`);
+  lines.push(`**任务概述**：${overview}`);
   lines.push(`**工作区**：${task.workspaceName}（\`${task.workspace}\`）`);
   lines.push(`**Agent**：\`${task.agent}\` · **来源**：${task.source === 'feishu' ? '飞书' : task.source === 'cli' ? '命令行' : 'VS Code'}`);
 
@@ -337,21 +383,22 @@ export function taskCard(task: Task, opts: TaskCardOptions = {}): object {
     lines.push(`**状态**：✅ 完成 · 耗时 ${duration} · ${formatClock(task.endedAt)}`);
     lines.push('');
     lines.push(`**结果**`);
-    const result = sanitizeFeishuMarkdown((task.result || '(无输出)').trim());
-    lines.push(truncate(result, maxResultChars));
-    if (result.length > maxResultChars) {
-      lines.push(`\n_结果已截断，在飞书发送 \`/log ${task.id}\` 查看完整日志。_`);
+    const result = redactSecrets(sanitizeFeishuMarkdown((task.result || '(无输出)').trim()));
+    const fitted = fitCardText(result, maxResultChars);
+    lines.push(fitted.text);
+    if (fitted.truncated) {
+      lines.push(`\n_卡片篇幅有限；发送 \`/log ${task.id}\` 可查看完整结果与日志。_`);
     }
   } else if (task.status === 'failed') {
     lines.push(`**状态**：❌ 失败 · 耗时 ${duration} · ${formatClock(task.endedAt)}`);
     lines.push('');
     lines.push(`**错误**`);
-    lines.push(truncate(sanitizeFeishuMarkdown((task.error || '未知错误').trim()), Math.max(800, maxResultChars)));
+    lines.push(fitCardText(redactSecrets(sanitizeFeishuMarkdown((task.error || '未知错误').trim())), Math.max(800, maxResultChars)).text);
     if (task.result) {
       lines.push('');
       lines.push(`**部分输出**`);
       lines.push(
-        truncate(sanitizeFeishuMarkdown(task.result.trim()), Math.max(400, Math.floor(maxResultChars / 2))),
+        fitCardText(redactSecrets(sanitizeFeishuMarkdown(task.result.trim())), Math.max(400, Math.floor(maxResultChars / 2))).text,
       );
     }
   } else if (task.status === 'stopped') {
@@ -382,15 +429,23 @@ export function taskCard(task: Task, opts: TaskCardOptions = {}): object {
     elements: [
       {
         tag: 'plain_text',
-        content: `任务 #${task.id} · 创建于 ${formatClock(task.createdAt)}${task.sessionId ? ` · 会话 ${task.sessionId.slice(0, 8)}…` : ''}`,
+        content: `任务 #${task.id} · 创建于 ${formatClock(task.createdAt)}${
+          task.sessionId
+            ? ` · ${task.sessionMode === 'resume' ? '续接' : task.sessionMode === 'new' ? '新建' : ''}会话 ${task.sessionId.slice(0, 8)}…`
+            : ''
+        }`,
       },
     ],
   });
-  return baseCard(meta.template, `${meta.emoji} ${meta.label} · 任务 #${task.id}`, elements);
+  return baseCard(
+    meta.template,
+    `${meta.emoji} ${meta.label} · 任务 #${task.id}${sessionTitleId ? ` · 会话 ${sessionTitleId}` : ''}${shortOverview ? ` · ${shortOverview}` : ''}`,
+    elements,
+  );
 }
 
-export function logCard(task: Task, logText: string): object {
-  return taskCard(task, { logView: true, logText });
+export function logCard(task: Task, logText: string, partLabel?: string, note?: string): object {
+  return taskCard(task, { logView: true, logText, partLabel, note });
 }
 
 export function helpCard(prefix = '/'): object {
@@ -406,7 +461,9 @@ export function helpCard(prefix = '/'): object {
     `- \`${prefix}agent\` 打开快捷切换面板；\`${prefix}agent claude|codex|custom\` 切换`,
     `- \`${prefix}session\` 查看当前工作区记住的 Agent 会话；\`${prefix}new\` 清除历史、开启新会话`,
     `- \`${prefix}list\` 最近 10 个任务`,
-    `- \`${prefix}log [任务号]\` 查看任务日志`,
+    `- \`${prefix}log [任务号]\` 查看完整任务日志（长日志分条或文件发送，不截断）`,
+    `- \`${prefix}doctor\` 本地自检：连接、工作区、Agent CLI、最近失败`,
+    `- \`${prefix}diff [任务号]\` 查看该任务工作区当前的 \`git status --short\` / \`git diff --stat\``,
     `- \`${prefix}new\` 清除当前会话的历史上下文（新开对话）`,
     `- \`${prefix}adopt\` 接入本机已有的 Claude / Codex 会话（如 VS Code 里刚开始的对话）；\`${prefix}adopt <会话ID>\` 直接指定`,
     `- \`${prefix}notify\` 查看/开关：群聊通知**默认开启**，只接收**当前 \`${prefix}ws\` 工作区**的所有 Agent / 任务状态更新（其他工作区先在群里 \`/ws\` 切换）；\`/notify off\` 可关闭本群，\`/notify on\` 恢复`,
@@ -414,6 +471,8 @@ export function helpCard(prefix = '/'): object {
     `- \`${prefix}retry <任务号>\` 重新执行任务`,
     '',
     '任务运行中会实时更新卡片；完成后自动推送结果，可直接在卡片上点「停止 / 重试 / 查看日志」。',
+    '',
+    '❓ **需要你决策时给选择框**：Agent 需要你选方案时会把选项推成可点选择卡片（Claude Code 的 AskUserQuestion 自动经 Hook 转发；其他 Agent 用 `feishu-bridge ask "问题" --option "选项A" --option "选项B"`）。你点一个按钮，结果会直接回到 Agent，卡片原地显示已选择 / 过期状态。',
     '',
     '💬 **Side question**：某个聊天有任务正在运行时，直接再发普通文字不会打断或排队，而是作为 **Side question** 在主任务继续运行的同时只读回答（独立卡片）；要停止/控制主任务仍用 `/stop`、`/log` 等命令。',
     '',
@@ -427,7 +486,7 @@ export function helpCard(prefix = '/'): object {
 }
 
 export function textCard(title: string, markdown: string, template: CardTemplate = 'blue'): object {
-  return baseCard(template, title, [{ tag: 'markdown', content: markdown }]);
+  return baseCard(template, redactSecrets(title), [{ tag: 'markdown', content: redactSecrets(markdown) }]);
 }
 
 export function unauthorizedCard(openId: string): object {
@@ -567,7 +626,7 @@ export function adoptCard(params: {
 }
 
 export interface PanelCardParams {
-  workspaces: Array<{ name: string; path: string; virtual?: boolean }>;
+  workspaces: Array<{ name: string; path: string; virtual?: boolean; virtualKey?: string }>;
   currentWorkspacePath?: string;
   agents: string[];
   currentAgent: string;
@@ -612,7 +671,7 @@ export function panelCard(params: PanelCardParams): object {
             text: `${w.path === params.currentWorkspacePath ? '✅ ' : ''}${w.name.slice(0, 20)}`,
             type: w.path === params.currentWorkspacePath ? ('primary' as const) : ('default' as const),
             act: 'panel',
-            value: { kind: 'workspace', value: w.virtual ? '@terminal-cli' : w.path, scopeId: params.scopeId },
+            value: { kind: 'workspace', value: w.virtual ? (w.virtualKey ?? w.path) : w.path, scopeId: params.scopeId },
           })),
         ),
       );
@@ -649,20 +708,160 @@ export function notifyCard(input: {
   title: string;
   body?: string;
   level?: 'info' | 'success' | 'error' | 'warning';
+  /** Task overview (user request) shown at the top of the card and in the title. */
+  taskSummary?: string;
+  /** Agent session id shown before the task overview (title + body). */
+  sessionId?: string;
 }): object {
   const level = input.level ?? 'info';
   const template: CardTemplate = level === 'success' ? 'green' : level === 'error' ? 'red' : level === 'warning' ? 'orange' : 'blue';
   const emoji = level === 'success' ? '✅' : level === 'error' ? '❌' : level === 'warning' ? '⚠️' : '🔔';
-  const title = `${emoji} ${input.title || '来自 VS Code 的通知'}`;
+  const rawTitle = redactSecrets(input.title || '来自 VS Code 的通知');
+  const summary = redactSecrets(String(input.taskSummary ?? '').trim());
+  const sessionId = redactSecrets(String(input.sessionId ?? '').trim());
+  const overview = taskOverview(summary || rawTitle, 300);
+  const shortOverview = summary ? taskOverview(summary, 36) : '';
+  const titleSession =
+    sessionId && !rawTitle.includes(sessionId.slice(0, 8)) ? ` · 会话 ${sessionId.slice(0, 8)}` : '';
+  const titleSuffix = shortOverview && !rawTitle.includes(shortOverview) ? ` · ${shortOverview}` : '';
+  const title = `${emoji} ${rawTitle}${titleSession}${titleSuffix}`;
   const elements: object[] = [];
-  if (input.body) {
-    elements.push({ tag: 'markdown', content: truncate(sanitizeFeishuMarkdown(input.body), 5000) });
+  const bodyText = input.body ? redactSecrets(sanitizeFeishuMarkdown(input.body)) : '';
+  const hasOverviewLine = /\*\*任务概述\*\*/.test(bodyText);
+  const hasSessionLine = /\*\*会话\*\*/.test(bodyText);
+  const sessionLine = sessionId ? `**会话**：\`${sessionId}\`` : '';
+  const content = hasOverviewLine
+    ? hasSessionLine || !sessionLine
+      ? bodyText
+      : bodyText.replace(/\*\*任务概述\*\*/, `${sessionLine}\n\n**任务概述**`)
+    : [sessionLine, `**任务概述**：${overview}`, ...(bodyText ? ['', bodyText] : [])].filter(Boolean).join('\n');
+  if (content) {
+    elements.push({ tag: 'markdown', content });
   }
   elements.push({
     tag: 'note',
     elements: [{ tag: 'plain_text', content: `Agent 飞书桥 · ${formatClock(Date.now())}` }],
   });
   return baseCard(template, title, elements);
+}
+
+export interface AskCardData {
+  id: string;
+  question: string;
+  detail?: string;
+  options: AskOption[];
+  status: AskStatus;
+  selected?: AskSelected;
+  workspaceName?: string;
+  agent?: string;
+  sessionId?: string;
+  expiresAt?: number;
+}
+
+/**
+ * Interactive choice card: pushes an agent's decision options to Feishu.
+ * Clicking a button sends a `card.action.trigger` with `{ act: 'ask', askId, optionId, index }`;
+ * the answered/expired/cancelled states replace the buttons in place.
+ */
+export function askCard(ask: AskCardData): object {
+  const question = redactSecrets(String(ask.question ?? '').trim() || '（未填写问题）');
+  const detail = ask.detail ? redactSecrets(sanitizeFeishuMarkdown(String(ask.detail).trim())) : '';
+  const short = truncate(question.replace(/\s+/g, ' '), 36);
+  const sessionId = redactSecrets(String(ask.sessionId ?? '').trim());
+  const sessionTitle = sessionId ? ` · 会话 ${sessionId.slice(0, 8)}` : '';
+  const meta: string[] = [];
+  if (ask.workspaceName) meta.push(`**工作区**：${redactSecrets(ask.workspaceName)}`);
+  if (ask.agent) meta.push(`**Agent**：\`${ask.agent}\``);
+  const metaLine = meta.join(' · ');
+  const sessionLine = sessionId ? `**会话**：\`${sessionId}\`` : '';
+  const optionLabel = (option: AskOption) => redactSecrets(option.label);
+  const optionLines = ask.options.map((option, i) => {
+    const desc = option.description ? ` — ${redactSecrets(sanitizeFeishuMarkdown(option.description))}` : '';
+    return `${i + 1}. **${optionLabel(option)}**${desc}`;
+  });
+
+  if (ask.status === 'answered') {
+    const selectedLabel = ask.selected?.label ? redactSecrets(ask.selected.label) : '（未知选项）';
+    const idx = typeof ask.selected?.index === 'number' ? `（选项 ${ask.selected.index + 1}）` : '';
+    const lines = [
+      ...(sessionLine ? [sessionLine, ''] : []),
+      `**问题**：${question}`,
+      ...(detail ? ['', detail] : []),
+      '',
+      `**已选择**：✅ **${selectedLabel}**${idx}`,
+    ];
+    if (ask.selected?.operatorOpenId) {
+      lines.push(`_由 \`${ask.selected.operatorOpenId}\` 于 ${formatClock(ask.selected.at || Date.now())} 点选_`);
+    }
+    if (metaLine) lines.push('', metaLine);
+    return baseCard('green', `✅ 已选择${sessionTitle}${short ? ` · ${short}` : ''}`, [
+      { tag: 'markdown', content: lines.join('\n') },
+      {
+        tag: 'note',
+        elements: [
+          {
+            tag: 'plain_text',
+            content: `Agent 飞书桥 · 选择结果已返回给发起提问的 Agent · ${formatClock(ask.selected?.at || Date.now())}`,
+          },
+        ],
+      },
+    ]);
+  }
+
+  if (ask.status === 'expired' || ask.status === 'cancelled') {
+    const expired = ask.status === 'expired';
+    const lines = [
+      ...(sessionLine ? [sessionLine, ''] : []),
+      `**问题**：${question}`,
+      ...(detail ? ['', detail] : []),
+      '',
+      expired ? '**状态**：⌛ 等待超时（未选择）' : '**状态**：🚫 已取消（不再需要选择）',
+    ];
+    if (metaLine) lines.push('', metaLine);
+    return baseCard('grey', `${expired ? '⌛ 选择已过期' : '🚫 选择已取消'}${sessionTitle}${short ? ` · ${short}` : ''}`, [
+      { tag: 'markdown', content: lines.join('\n') },
+      { tag: 'note', elements: [{ tag: 'plain_text', content: 'Agent 飞书桥 · 该选择已失效' }] },
+    ]);
+  }
+
+  const lines = [
+    ...(sessionLine ? [sessionLine, ''] : []),
+    `**需要你选择**：${question}`,
+    ...(detail ? ['', detail] : []),
+  ];
+  if (ask.options.some((option) => option.description)) {
+    lines.push('', '**选项说明**', ...optionLines);
+  }
+  if (metaLine) lines.push('', metaLine);
+  const elements: object[] = [{ tag: 'markdown', content: lines.join('\n') }];
+  for (let i = 0; i < ask.options.length; i += 2) {
+    const chunk = ask.options.slice(i, i + 2);
+    elements.push(
+      actionRow(
+        chunk.map((option, offset): ButtonSpec => {
+          const index = i + offset;
+          return {
+            text: `${index + 1}. ${truncate(optionLabel(option), 40)}`,
+            type: index === 0 ? 'primary' : 'default',
+            act: 'ask',
+            value: { askId: ask.id, optionId: option.id, index },
+          };
+        }),
+      ),
+    );
+  }
+  elements.push({
+    tag: 'note',
+    elements: [
+      {
+        tag: 'plain_text',
+        content:
+          `Agent 飞书桥 · 点击按钮选择，结果会直接返回给 Agent` +
+          `${ask.expiresAt ? ` · 截止 ${formatClock(ask.expiresAt)}` : ''}`,
+      },
+    ],
+  });
+  return baseCard('wathet', `❓ 需要你选择${sessionTitle}${short ? ` · ${short}` : ''}`, elements);
 }
 
 export function targetLabel(target: SendTarget): string {

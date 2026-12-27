@@ -9,3 +9,7 @@ esbuild.mjs
 .gitignore
 .github/**
 .gitignore
+
+.context/**
+AGENTS.md
+CLAUDE.md

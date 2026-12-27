@@ -10,12 +10,14 @@ import type {
 
 export interface MockRecord {
   at: number;
-  kind: 'send' | 'reply' | 'patch';
+  kind: 'send' | 'reply' | 'patch' | 'file';
   messageId: string;
   replyTo?: string;
   target?: SendTarget;
   card: object;
   replyInThread?: boolean;
+  fileName?: string;
+  fileSize?: number;
 }
 
 /** A local-only transport used for tests and for trying the bridge without Feishu credentials. */
@@ -83,6 +85,21 @@ export class MockTransport implements Transport {
     this.record(rec);
     this.log(`[mock] reply ${newId} -> ${messageId}${opts?.replyInThread ? ' (in thread)' : ''} | ${cardTitle(card)}`);
     return newId;
+  }
+
+  async sendFile(target: SendTarget, file: { buffer: Buffer; fileName: string }): Promise<string | undefined> {
+    const messageId = `mock-file-${++this.seq}`;
+    this.record({
+      at: Date.now(),
+      kind: 'file',
+      messageId,
+      target,
+      card: {},
+      fileName: file.fileName,
+      fileSize: file.buffer.length,
+    });
+    this.log(`[mock] file ${messageId} -> ${target.receiveIdType}:${target.receiveId} | ${file.fileName} (${file.buffer.length} bytes)`);
+    return messageId;
   }
 
   async patchCard(messageId: string, card: object): Promise<void> {

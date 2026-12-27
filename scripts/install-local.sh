@@ -46,15 +46,19 @@ chmod +x "$ROOT/scripts/feishu-stop-notify.py" 2>/dev/null || true
 if [[ -d "$HOME/.claude" ]]; then
   mkdir -p "$HOME/.claude/hooks"
   cp "$ROOT/scripts/feishu-stop-notify.py" "$HOME/.claude/hooks/feishu-stop-notify.py"
-  chmod +x "$HOME/.claude/hooks/feishu-stop-notify.py"
-  echo "Claude Stop hook 脚本已更新：$HOME/.claude/hooks/feishu-stop-notify.py"
+  cp "$ROOT/scripts/feishu_hook_common.py" "$HOME/.claude/hooks/feishu_hook_common.py"
+  cp "$ROOT/scripts/feishu-ask-hook.py" "$HOME/.claude/hooks/feishu-ask-hook.py"
+  chmod +x "$HOME/.claude/hooks/feishu-stop-notify.py" "$HOME/.claude/hooks/feishu_hook_common.py" "$HOME/.claude/hooks/feishu-ask-hook.py"
+  echo "Claude Stop/Ask hook 脚本已更新：$HOME/.claude/hooks/"
 fi
 python3 "$ROOT/scripts/install-notify-hooks.py" --home "$HOME"
 if [[ -d "$HOME/.claude" ]]; then
   mkdir -p "$HOME/.claude/hooks"
   cp "$ROOT/scripts/feishu-stop-notify.py" "$HOME/.claude/hooks/feishu-stop-notify.py"
-  chmod +x "$HOME/.claude/hooks/feishu-stop-notify.py"
-  echo "Claude Stop hook 已更新：$HOME/.claude/hooks/feishu-stop-notify.py"
+  cp "$ROOT/scripts/feishu_hook_common.py" "$HOME/.claude/hooks/feishu_hook_common.py"
+  cp "$ROOT/scripts/feishu-ask-hook.py" "$HOME/.claude/hooks/feishu-ask-hook.py"
+  chmod +x "$HOME/.claude/hooks/feishu-stop-notify.py" "$HOME/.claude/hooks/feishu_hook_common.py" "$HOME/.claude/hooks/feishu-ask-hook.py"
+  echo "Claude Stop/Ask hook 已更新：$HOME/.claude/hooks/feishu-ask-hook.py"
   # Terminal CLI delivery injects into the original Claude session through Claude
   # Code's local cc-socks peer channel; the target session accepts it only when
   # crossSessionInbound is "accept" (default "hold" waits for manual approval).

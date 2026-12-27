@@ -90,6 +90,11 @@ export function firstLine(text: string, max = 80): string {
   return truncate(line ?? '', max);
 }
 
+/** One-line task overview shown in Feishu cards / notifications (collapsed whitespace, truncated). */
+export function taskOverview(text: string, max = 200): string {
+  return truncate(String(text ?? '').replace(/\s+/g, ' ').trim(), max);
+}
+
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -102,4 +107,83 @@ export function timeAgo(ts: number): string {
   if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
   if (diff < 30 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`;
   return formatClock(ts).slice(0, 10);
+}
+
+/** UTF-8 byte length (Feishu card/message limits are byte-based). */
+export function byteLength(text: string): number {
+  return Buffer.byteLength(String(text ?? ''), 'utf8');
+}
+
+/**
+ * Split text into chunks no larger than maxBytes (UTF-8), preferring line
+ * boundaries. Returns [] for empty text. Never drops characters.
+ */
+export function chunkText(text: string, maxBytes = 12000): string[] {
+  const str = String(text ?? '');
+  if (!str) return [];
+  if (maxBytes < 64) maxBytes = 64;
+  if (byteLength(str) <= maxBytes) return [str];
+  const chunks: string[] = [];
+  const flush = (value: string) => {
+    if (value) chunks.push(value);
+  };
+  const splitOversized = (piece: string): string => {
+    // Split a single huge line by byte budget using binary search on code units.
+    let rest = piece;
+    while (rest && byteLength(rest) > maxBytes) {
+      let lo = 1;
+      let hi = rest.length;
+      let best = 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (byteLength(rest.slice(0, mid)) <= maxBytes) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      // Do not split a UTF-16 surrogate pair.
+      if (best > 1 && /[\uD800-\uDBFF]/.test(rest[best - 1])) best -= 1;
+      flush(rest.slice(0, best));
+      rest = rest.slice(best);
+    }
+    return rest;
+  };
+  const lines = str.split('\n');
+  let current = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    const piece = `${lines[i]}${i < lines.length - 1 ? '\n' : ''}`;
+    if (byteLength(current) + byteLength(piece) <= maxBytes) {
+      current += piece;
+      continue;
+    }
+    flush(current);
+    current = '';
+    if (byteLength(piece) <= maxBytes) {
+      current = piece;
+    } else {
+      current = splitOversized(piece);
+    }
+  }
+  flush(current);
+  return chunks;
+}
+
+/** Redact high-confidence secrets from text sent to Feishu (keys, tokens, private keys). */
+export function redactSecrets(text: string): string {
+  let out = String(text ?? '');
+  if (!out) return out;
+  out = out.replace(/-----BEGIN ([A-Z ]*PRIVATE KEY)-----[\s\S]*?-----END \1-----/g, '[REDACTED PRIVATE KEY]');
+  out = out.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/g, '$1***');
+  out = out.replace(/\b(sk-[A-Za-z0-9_-]{16,})/g, 'sk-***');
+  out = out.replace(/\b(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, 'ghp_***');
+  out = out.replace(/\b(xox[baprs]-[A-Za-z0-9-]{10,})\b/g, 'xox-***');
+  out = out.replace(/\b(AKIA[0-9A-Z]{16})\b/g, 'AKIA***');
+  out = out.replace(/\b(AIza[0-9A-Za-z_-]{20,})\b/g, 'AIza***');
+  out = out.replace(
+    /\b(app[_-]?secret|appSecret|api[_-]?key|apiKey|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|secret|password|passwd)\b(\s*[:=]\s*["']?)([A-Za-z0-9._~+/=-]{12,})/gi,
+    '$1$2***',
+  );
+  return out;
 }

@@ -3,7 +3,15 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { deliverAntigravityMessage } from './core/antigravityDelivery.ts';
 import { Bridge, BRIDGE_VERSION } from './core/bridge.ts';
+import {
+  DaemonClient,
+  isDaemonRuntime,
+  readDaemonRuntime,
+  spawnDaemonProcess,
+} from './core/daemonClient.ts';
+import { writeDaemonSettings } from './core/daemonHost.ts';
 import { stateLabel, statusMeta } from './core/cards.ts';
 import { verifyCredentials } from './core/feishuTransport.ts';
 import { setupAppViaQr } from './core/qrSetup.ts';
@@ -11,6 +19,7 @@ import { listWindows } from './core/registry.ts';
 import { execOnWindow, invokeClaudeChatOnWindow } from './core/remoteExec.ts';
 import {
   DEFAULT_SETTINGS,
+  TERMINAL_WORKSPACE_KEY,
   TERMINAL_WORKSPACE_NAME,
   type BridgeSettings,
   type QuotedDeliveryRequest,
@@ -34,10 +43,14 @@ import {
 } from './core/panelDelivery.ts';
 import { firstLine, formatClock, formatDuration, truncate } from './core/util.ts';
 import { WindowAgent } from './core/windowAgent.ts';
+import { loadExtraWorkspaces } from './core/workspaces.ts';
 
 const SECRET_KEY = 'agentFeishuBridge.appSecret';
 
-let bridge: Bridge | undefined;
+let bridge: Bridge | DaemonClient | undefined;
+let daemonClient: DaemonClient | undefined;
+let daemonRestarting = false;
+let daemonPendingRestart = false;
 let outputChannel: vscode.OutputChannel | undefined;
 let statusBarItem: vscode.StatusBarItem | undefined;
 let treeProvider: TasksTreeProvider | undefined;
@@ -57,6 +70,7 @@ let stopping = false;
 let credChangeTimer: NodeJS.Timeout | undefined;
 let windowAgent: WindowAgent | undefined;
 let localWindowId = '';
+let daemonScriptWatcherPath = '';
 
 interface CredentialsFile {
   appId?: string;
@@ -204,6 +218,9 @@ async function deliverClaudePanelMessage(
  * - VS Code Claude completion cards: write a stream-json user frame into the live
  *   Claude Code chat CLI child (the right sidebar / editor chat panel); the CLI
  *   replays it to stdout so the chat UI shows the message and runs the turn.
+ * - VS Code Antigravity completion cards: call the workspace's local Antigravity
+ *   hub RPC (`SendUserCascadeMessage`) so the message appears and runs in the
+ *   Antigravity chat panel.
  * - Terminal Claude cards: if that exact session is idle in one of this window's
  *   integrated terminals, type the prompt straight into that terminal; otherwise open
  *   a terminal that resumes the session with `claude --resume <id> <prompt>`.
@@ -250,9 +267,20 @@ async function deliverClaudeChatInThisWindow(request: QuotedDeliveryRequest): Pr
     return { ok: false, error: queued.error || 'Codex 会话投递失败' };
   }
 
-  if (agent !== 'claude') return { ok: false, error: `不支持的 VS Code Agent：${agent}` };
+  if (agent !== 'claude' && agent !== 'antigravity') {
+    return { ok: false, error: `不支持的 VS Code Agent：${agent}` };
+  }
   const owns = getWorkspaces().some((w) => isPathWithin(w.path, target));
   if (!owns) return { ok: false, error: `本窗口没有打开工作区 ${path.basename(request.workspace)}` };
+  if (agent === 'antigravity') {
+    try {
+      const delivered = await deliverAntigravityMessage(target, request.sessionId, request.prompt);
+      if (!delivered.ok) return { ok: false, error: delivered.error || 'Antigravity 会话投递失败' };
+      return { ok: true, mode: 'panel-input' };
+    } catch (error) {
+      return { ok: false, error: `投递到 VS Code Antigravity 聊天失败：${errorMessage(error)}` };
+    }
+  }
   return deliverClaudePanelMessage(request.sessionId, target, request.prompt);
 }
 
@@ -282,30 +310,40 @@ function terminalWorkspaceInfo(): WorkspaceInfo {
   } catch {
     dir = os.homedir();
   }
-  return { name: TERMINAL_WORKSPACE_NAME, path: dir, virtual: true };
+  return { name: TERMINAL_WORKSPACE_NAME, path: dir, virtual: true, virtualKey: TERMINAL_WORKSPACE_KEY };
 }
 
 /**
  * Every workspace folder of every VS Code window sharing this bridge home,
  * annotated with the owning window. Local folders come first so duplicate
- * paths resolve to this window. A virtual `terminal-cli` workspace (no
- * windowId, runs locally in the primary host) is appended for terminal tasks.
+ * paths resolve to this window. Fixed extra virtual workspaces and the dynamic
+ * `terminal-cli` virtual workspace (no windowId, runs locally in the primary
+ * host) are appended afterwards.
  */
 function getBridgeWorkspaces(): WorkspaceInfo[] {
   const local = getWorkspaces().map((w) => ({ ...w, windowId: localWindowId || undefined }));
-  if (!localWindowId || !bridgeHomeDir) return [...local, terminalWorkspaceInfo()];
   const merged: WorkspaceInfo[] = [...local];
-  const seen = new Set(local.map((w) => w.path));
-  for (const reg of listWindows(bridgeHomeDir)) {
-    if (reg.windowId === localWindowId) continue;
-    for (const w of reg.workspaces ?? []) {
-      if (!w?.path || seen.has(w.path)) continue;
-      seen.add(w.path);
-      merged.push({ name: w.name || path.basename(w.path), path: w.path, windowId: reg.windowId });
+  const seen = new Set(local.map((w) => path.resolve(w.path)));
+  if (localWindowId && bridgeHomeDir) {
+    for (const reg of listWindows(bridgeHomeDir)) {
+      if (reg.windowId === localWindowId) continue;
+      for (const w of reg.workspaces ?? []) {
+        if (!w?.path) continue;
+        const resolved = path.resolve(w.path);
+        if (seen.has(resolved)) continue;
+        seen.add(resolved);
+        merged.push({ name: w.name || path.basename(w.path), path: w.path, windowId: reg.windowId });
+      }
     }
   }
+  for (const w of loadExtraWorkspaces(bridgeHomeDir)) {
+    const resolved = path.resolve(w.path);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    merged.push(w);
+  }
   // Virtual terminal workspace appended last; it has no windowId so TaskManager runs it locally.
-  if (!merged.some((w) => w.virtual)) merged.push(terminalWorkspaceInfo());
+  if (!merged.some((w) => w.virtual && w.name === TERMINAL_WORKSPACE_NAME)) merged.push(terminalWorkspaceInfo());
   return merged;
 }
 
@@ -380,7 +418,7 @@ function readSettings(appSecret: string): BridgeSettings {
     maxConcurrentTasks: Math.max(1, Number(cfg.get<number>('maxConcurrentTasks', 1)) || 1),
     taskTimeoutMinutes: Math.max(1, Number(cfg.get<number>('taskTimeoutMinutes', 60)) || 60),
     progressIntervalSeconds: Math.max(1, Number(cfg.get<number>('progressIntervalSeconds', 5)) || 5),
-    maxResultChars: Math.max(200, Number(cfg.get<number>('maxResultChars', 2500)) || 2500),
+    maxResultChars: Math.max(200, Number(cfg.get<number>('maxResultChars', 6000)) || 6000),
     allowGroupChats: !!cfg.get<boolean>('allowGroupChats', false),
     apiPort: Math.min(65535, Math.max(1024, Number(cfg.get<number>('apiPort', 17766)) || 17766)),
     notifyVsCodeTaskEvents: (['off', 'failures', 'all'].includes(notifyMode)
@@ -395,11 +433,256 @@ function readSettings(appSecret: string): BridgeSettings {
     ),
     deliverQuotedToVsCodeChat: cfg.get<boolean>('deliverQuotedToVsCodeChat', true) !== false,
     transcribeVoice: cfg.get<boolean>('transcribeVoice', true) !== false,
+    terminalWorkspace: String(cfg.get<string>('terminalWorkspace', '') ?? '').trim(),
   };
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+// ---------------------------------------------------------------------------
+// Standalone execution core (daemon / sidecar) support.
+
+function daemonEnabled(): boolean {
+  try {
+    return vscode.workspace.getConfiguration('feishuBridge').get<boolean>('useDaemon', true) !== false;
+  } catch {
+    return true;
+  }
+}
+
+function daemonScriptPath(): string {
+  return path.join(__dirname, 'daemon.js');
+}
+
+async function probeDaemon(homeDir: string, timeoutMs = 1500): Promise<{ ok: boolean; pid?: number; version?: string }> {
+  const runtime = readDaemonRuntime(homeDir);
+  if (!isDaemonRuntime(runtime)) return { ok: false };
+  try {
+    const response = await fetch(`http://127.0.0.1:${runtime.port}/status`, {
+      headers: { Authorization: `Bearer ${runtime.token}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) return { ok: false };
+    const data = (await response.json()) as any;
+    if (!data?.ok) return { ok: false };
+    return { ok: true, pid: runtime.pid, version: runtime.version };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function syncDaemonSettingsFile(): BridgeSettings {
+  const settings = readSettings(appSecretValue);
+  try {
+    writeDaemonSettings(bridgeHomeDir, settings);
+  } catch (error) {
+    logFn(`写入执行核心设置失败：${errorMessage(error)}`);
+  }
+  return settings;
+}
+
+async function applyBridgeSettings(): Promise<void> {
+  if (daemonClient) {
+    const settings = syncDaemonSettingsFile();
+    try {
+      await daemonClient.updateSettings(settings);
+    } catch (error) {
+      logFn(`同步设置到执行核心失败：${errorMessage(error)}`);
+    }
+    return;
+  }
+  if (bridge) await (bridge as Bridge).applySettings();
+}
+
+async function ensureDaemonRunning(): Promise<boolean> {
+  if (!daemonEnabled()) return false;
+  const script = daemonScriptPath();
+  if (!fs.existsSync(script)) {
+    logFn(`未找到执行核心脚本 ${script}，回退内嵌模式`);
+    return false;
+  }
+  const existing = await probeDaemon(bridgeHomeDir);
+  if (existing.ok) {
+    daemonClient = new DaemonClient(bridgeHomeDir);
+    return true;
+  }
+  // Stale runtime from a dead/hung daemon: clean up before spawning a new one.
+  const stale = readDaemonRuntime(bridgeHomeDir);
+  if (stale && isDaemonRuntime(stale)) {
+    try {
+      process.kill(stale.pid, 'SIGTERM');
+    } catch {
+      /* ignore */
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  const lockFile = path.join(bridgeHomeDir, 'daemon.lock');
+  const acquireLock = (): boolean => {
+    try {
+      const fd = fs.openSync(lockFile, 'wx');
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      fs.closeSync(fd);
+      return true;
+    } catch (error: any) {
+      if (error?.code !== 'EEXIST') return false;
+      try {
+        const lock = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+        if (typeof lock?.pid === 'number' && pidAlive(lock.pid) && Date.now() - Number(lock.at ?? 0) < 15_000) {
+          return false;
+        }
+      } catch {
+        /* stale/corrupt lock */
+      }
+      try {
+        fs.unlinkSync(lockFile);
+        return acquireLockOnce();
+      } catch {
+        return false;
+      }
+    }
+  };
+  const acquireLockOnce = (): boolean => {
+    try {
+      const fd = fs.openSync(lockFile, 'wx');
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      fs.closeSync(fd);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let mine = acquireLock();
+  if (!mine) {
+    // Another VS Code window is starting the daemon right now; wait for it.
+    logFn('另一个窗口正在启动执行核心，等待其就绪…');
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((r) => setTimeout(r, 500));
+      if ((await probeDaemon(bridgeHomeDir)).ok) {
+        daemonClient = new DaemonClient(bridgeHomeDir);
+        return true;
+      }
+      if (i % 4 === 3) {
+        mine = acquireLock();
+        if (mine) break;
+      }
+    }
+    if (!mine) {
+      logFn('等待执行核心启动超时');
+      return false;
+    }
+  }
+  try {
+    syncDaemonSettingsFile();
+    const child = spawnDaemonProcess({ homeDir: bridgeHomeDir, scriptPath: script });
+    logFn(`正在启动执行核心（daemon）v${BRIDGE_VERSION} · PID ${child.pid ?? '?'} …`);
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 350));
+      const runtime = readDaemonRuntime(bridgeHomeDir);
+      if (!runtime || !isDaemonRuntime(runtime)) continue;
+      if (child.pid && runtime.pid !== child.pid) continue;
+      const probe = await probeDaemon(bridgeHomeDir);
+      if (probe.ok) {
+        daemonClient = new DaemonClient(bridgeHomeDir);
+        logFn(`执行核心已就绪：PID ${runtime.pid} · v${runtime.version}`);
+        return true;
+      }
+    }
+    logFn('执行核心启动超时（15s），回退内嵌模式');
+    return false;
+  } catch (error) {
+    logFn(`启动执行核心失败：${errorMessage(error)}，回退内嵌模式`);
+    return false;
+  } finally {
+    if (mine) {
+      try {
+        fs.unlinkSync(lockFile);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+async function restartDaemonProcess(reason: string): Promise<boolean> {
+  if (!daemonClient || daemonRestarting) return false;
+  daemonRestarting = true;
+  daemonPendingRestart = false;
+  try {
+    logFn(`正在重启执行核心（${reason}）…`);
+    const oldRuntime = readDaemonRuntime(bridgeHomeDir);
+    syncDaemonSettingsFile();
+    if (oldRuntime && isDaemonRuntime(oldRuntime)) {
+      try {
+        process.kill(oldRuntime.pid, 'SIGTERM');
+      } catch {
+        /* already gone */
+      }
+      for (let i = 0; i < 40; i += 1) {
+        await new Promise((r) => setTimeout(r, 200));
+        if (!pidAlive(oldRuntime.pid)) break;
+      }
+      if (pidAlive(oldRuntime.pid)) {
+        try {
+          process.kill(oldRuntime.pid, 'SIGKILL');
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    daemonClient.stopPolling();
+    const ok = await ensureDaemonRunning();
+    if (!ok || !daemonClient) {
+      logFn('执行核心重启失败');
+      return false;
+    }
+    const dc = daemonClient;
+    bridge = dc;
+    dc.startPolling(handleDaemonUpdate, 1500);
+    const settings = readSettings(appSecretValue);
+    try {
+      await dc.updateSettings(settings);
+    } catch (error) {
+      logFn(`重启后同步设置失败：${errorMessage(error)}`);
+    }
+    await dc.refreshNow();
+    logFn(`执行核心已重启：PID ${dc.daemonPid ?? '?'} · v${dc.version || BRIDGE_VERSION}`);
+    scheduleRefresh();
+    return true;
+  } finally {
+    daemonRestarting = false;
+  }
+}
+
+function handleDaemonUpdate(): void {
+  scheduleRefresh();
+  if (daemonPendingRestart && daemonClient && !daemonRestarting) {
+    const counts = daemonClient.tasks.counts();
+    if (counts.running === 0 && counts.queued === 0) {
+      void restartDaemonProcess('检测到新版本且任务已空闲');
+    }
+  }
+}
+
+function watchDaemonScript(): void {
+  if (!daemonClient) return;
+  const script = daemonScriptPath();
+  if (daemonScriptWatcherPath) fs.unwatchFile(daemonScriptWatcherPath);
+  daemonScriptWatcherPath = script;
+  fs.watchFile(script, { interval: 2000 }, (curr, prev) => {
+    if (!daemonClient || curr.mtimeMs === prev.mtimeMs) return;
+    const runtime = readDaemonRuntime(bridgeHomeDir);
+    const startedAt = Number(runtime?.startedAt || 0);
+    if (curr.mtimeMs <= startedAt) return; // already running this build
+    daemonPendingRestart = true;
+    const counts = daemonClient.tasks.counts();
+    if (counts.running === 0 && counts.queued === 0) {
+      void restartDaemonProcess('检测到执行核心新版本');
+    } else {
+      logFn('检测到执行核心新版本；当前有任务运行，等待空闲后热重启执行核心');
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -696,8 +979,9 @@ async function becomePrimary(): Promise<void> {
   isPrimary = true;
   lockPid = undefined;
   writePrimaryPref();
-  if (!bridge) {
-    bridge = new Bridge({
+  let embedded = bridge instanceof Bridge ? bridge : undefined;
+  if (!embedded) {
+    embedded = new Bridge({
       homeDir: bridgeHomeDir,
       getSettings: () => readSettings(appSecretValue),
       getWorkspaces: getBridgeWorkspaces,
@@ -726,9 +1010,10 @@ async function becomePrimary(): Promise<void> {
         return { ok: false, error: `找不到打开工作区 ${path.basename(target)} 的 VS Code 窗口` };
       },
     });
+    bridge = embedded;
   }
   try {
-    await bridge.start();
+    await embedded.start();
   } catch (error) {
     logFn(`飞书桥启动失败：${errorMessage(error)}`);
     vscode.window.showErrorMessage(`Agent 飞书桥启动失败：${errorMessage(error)}`);
@@ -767,7 +1052,7 @@ async function stepDown(): Promise<void> {
   // Release the lock BEFORE disposing: a slow/hung WebSocket close must never
   // block another VS Code window (or a reloaded window) from taking over.
   releaseLock();
-  if (b) {
+  if (b instanceof Bridge) {
     try {
       await Promise.race([b.dispose(), new Promise((resolve) => setTimeout(resolve, 2000))]);
     } catch {
@@ -777,7 +1062,7 @@ async function stepDown(): Promise<void> {
 }
 
 /** Returns the running bridge if this window is primary; otherwise shows a hint and returns undefined. */
-async function needBridge(): Promise<Bridge | undefined> {
+async function needBridge(): Promise<Bridge | DaemonClient | undefined> {
   if (bridge) return bridge;
   const lock = readLock();
   const pid = lockPid ?? lock?.pid;
@@ -825,7 +1110,10 @@ function updateStatusBar(): void {
   statusBarItem.text = map[state] ?? `$(radio-tower) 飞书桥: ${state}`;
   const detail = bridge.connError || bridge.connDetail || '';
   const counts = bridge.tasks.counts();
-  statusBarItem.tooltip = `Agent 飞书桥 · ${stateLabel(state)}${detail ? `（${detail}）` : ''}\n运行中 ${counts.running} · 排队 ${counts.queued}\n点击查看状态与操作`;
+  statusBarItem.tooltip =
+    `Agent 飞书桥 · ${stateLabel(state)}${detail ? `（${detail}）` : ''}\n` +
+    `${daemonClient ? `执行核心：daemon PID ${daemonClient.daemonPid ?? '?'}（可热更新）\n` : ''}` +
+    `运行中 ${counts.running} · 排队 ${counts.queued}\n点击查看状态与操作`;
   statusBarItem.backgroundColor =
     state === 'error' ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
   statusBarItem.show();
@@ -959,16 +1247,23 @@ class TasksTreeProvider implements vscode.TreeDataProvider<NodeInfo> {
         description: `${settings.agent}（claude / codex / custom）`,
         icon: new vscode.ThemeIcon('hubot'),
       },
-      {
-        id: 'info:lock',
-        label: '主窗口',
-        description: `PID ${process.pid}`,
-        icon: new vscode.ThemeIcon('window'),
-      },
+      daemonClient
+        ? {
+            id: 'info:lock',
+            label: '执行核心（daemon）',
+            description: `PID ${daemonClient.daemonPid ?? '?'} · 可热更新`,
+            icon: new vscode.ThemeIcon('server-process'),
+          }
+        : {
+            id: 'info:lock',
+            label: '主窗口',
+            description: `PID ${process.pid}`,
+            icon: new vscode.ThemeIcon('window'),
+          },
       {
         id: 'info:version',
         label: '版本',
-        description: `v${BRIDGE_VERSION}`,
+        description: `v${daemonClient?.version || BRIDGE_VERSION}`,
         icon: new vscode.ThemeIcon('info'),
       },
     ];
@@ -1061,7 +1356,7 @@ function taskIdFromArg(arg: unknown): number | undefined {
   return undefined;
 }
 
-async function pickTask(b: Bridge, placeHolder: string, filter: (t: Task) => boolean): Promise<Task | undefined> {
+async function pickTask(b: Bridge | DaemonClient, placeHolder: string, filter: (t: Task) => boolean): Promise<Task | undefined> {
   const tasks = [...b.tasks.tasks].filter(filter).sort((a, b) => b.id - a.id).slice(0, 30);
   if (!tasks.length) return undefined;
   if (tasks.length === 1) return tasks[0];
@@ -1072,14 +1367,23 @@ async function pickTask(b: Bridge, placeHolder: string, filter: (t: Task) => boo
   return picked?.task;
 }
 
-async function openTaskDetail(b: Bridge, id: number): Promise<void> {
-  const t = b.tasks.getTask(id);
+async function openTaskDetail(b: Bridge | DaemonClient, id: number): Promise<void> {
+  let t = b.tasks.getTask(id);
+  let log = '';
+  if (daemonClient) {
+    const detail = await daemonClient.getTaskDetail(id);
+    if (detail) {
+      t = detail.task;
+      log = detail.log;
+    }
+  } else if (t) {
+    log = b.tasks.getLog(t);
+  }
   if (!t) {
     vscode.window.showWarningMessage(`找不到任务 #${id}`);
     return;
   }
   const meta = statusMeta(t.status);
-  const log = b.tasks.getLog(t, 12000);
   const lines: string[] = [
     `# 任务 #${t.id} · ${meta.emoji} ${meta.label}`,
     '',
@@ -1172,6 +1476,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   /** One-click switch: make this VS Code window hold the Feishu connection. */
   const takeoverPrimary = async (): Promise<void> => {
+    if (daemonClient) {
+      vscode.window.showInformationMessage('当前由独立执行核心（daemon）托管飞书连接，无需切换主窗口；如需更新核心请用「重启执行核心」。');
+      return;
+    }
     if (isPrimary && bridge) {
       vscode.window.showInformationMessage('本窗口已经是持有飞书连接的主窗口。');
       return;
@@ -1215,7 +1523,46 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     cmd('agentFeishuBridge.showLog', () => {
+      try {
+        if (fs.existsSync(logFile)) {
+          const stat = fs.statSync(logFile);
+          const size = Math.min(stat.size, 200_000);
+          const fd = fs.openSync(logFile, 'r');
+          const buf = Buffer.alloc(size);
+          try {
+            fs.readSync(fd, buf, 0, size, stat.size - size);
+          } finally {
+            fs.closeSync(fd);
+          }
+          const text = buf.toString('utf8');
+          const lines = text.split(/\r?\n/);
+          if (size < stat.size) lines.shift();
+          outputChannel?.clear();
+          outputChannel?.append(lines.join('\n'));
+        }
+      } catch {
+        /* fall back to existing output */
+      }
       outputChannel?.show(true);
+    }),
+
+    cmd('agentFeishuBridge.restartDaemon', async () => {
+      if (!daemonClient) {
+        vscode.window.showInformationMessage('当前使用内嵌执行核心，不需要重启执行核心；修改扩展代码需重载窗口。');
+        return;
+      }
+      const counts = daemonClient.tasks.counts();
+      if (counts.running > 0 || counts.queued > 0) {
+        const picked = await vscode.window.showWarningMessage(
+          `当前有 ${counts.running} 个运行中 / ${counts.queued} 个排队任务，重启执行核心会中断它们。`,
+          { modal: true },
+          '仍要重启',
+        );
+        if (picked !== '仍要重启') return;
+      }
+      const ok = await restartDaemonProcess('手动重启');
+      if (ok) vscode.window.showInformationMessage('执行核心已热重启（未重载 VS Code）。');
+      else vscode.window.showErrorMessage('执行核心重启失败，请查看日志。');
     }),
 
     cmd('agentFeishuBridge.takeover', () => takeoverPrimary()),
@@ -1262,7 +1609,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await context.secrets.store(SECRET_KEY, result.appSecret);
         appSecretValue = result.appSecret;
       }
-      if (bridge) await bridge.applySettings();
+      await applyBridgeSettings();
       refreshAll();
       const warnings = result.warnings?.length ? `\n注意：${result.warnings.join('；')}` : '';
       vscode.window.showInformationMessage(
@@ -1329,7 +1676,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       } else {
         vscode.window.showWarningMessage(`⚠️ 凭证验证失败：${verify.error}。设置已保存，修正后可运行「飞书桥: 测试连接」。`);
       }
-      if (bridge) await bridge.applySettings();
+      await applyBridgeSettings();
       refreshAll();
     }),
 
@@ -1441,7 +1788,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       });
       if (!prompt || !prompt.trim()) return;
       try {
-        const task = b.dispatchLocalTask(prompt.trim(), {
+        const task = await b.dispatchLocalTask(prompt.trim(), {
           workspace: workspacePath,
           agent: agentPick.label,
           source: 'vscode',
@@ -1496,7 +1843,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         await takeoverPrimary();
         return;
       }
-      const s = b.getStatus() as any;
+      const s = (await b.getStatus()) as any;
       const summary = [
         `连接：${stateLabel(b.connState)}（${s.connection?.transport}）${s.connection?.error ? ` · ${s.connection.error}` : s.connection?.detail ? ` · ${s.connection.detail}` : ''}`,
         `本地 CLI API：${b.apiServer ? `http://127.0.0.1:${b.apiServer.port}` : '未启动'}`,
@@ -1509,6 +1856,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         { label: '$(gear) 配置飞书应用', command: 'agentFeishuBridge.configure' },
         { label: '$(plug) 测试连接', command: 'agentFeishuBridge.testConnection' },
         { label: '$(debug-restart) 重启连接', command: 'agentFeishuBridge.restart' },
+        ...(daemonClient
+          ? [{ label: '$(sync) 重启执行核心（热更新）', command: 'agentFeishuBridge.restartDaemon' }]
+          : []),
         { label: '$(add) 新建 Agent 任务', command: 'agentFeishuBridge.newTask' },
         { label: '$(send) 发送消息到飞书', command: 'agentFeishuBridge.sendMessage' },
         { label: '$(output) 打开日志', command: 'agentFeishuBridge.showLog' },
@@ -1552,7 +1902,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.window.showInformationMessage('当前没有运行中或排队中的任务。');
         return;
       }
-      const r = b.stopTask(id);
+      const r = await b.stopTask(id);
       if (r.ok) vscode.window.showInformationMessage(r.message);
       else vscode.window.showWarningMessage(r.message);
     }),
@@ -1567,7 +1917,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
       if (id === undefined) return;
       try {
-        const newTask = b.retryTaskById(id);
+        const newTask = await b.retryTaskById(id);
         if (!newTask) {
           vscode.window.showWarningMessage(`找不到任务 #${id}`);
           return;
@@ -1584,7 +1934,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('feishuBridge')) return;
       log('检测到配置变更，正在应用…');
-      if (bridge) void bridge.applySettings().then(() => refreshAll());
+      void applyBridgeSettings().then(() => refreshAll());
       refreshAll();
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
@@ -1620,6 +1970,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           body: `来源：${source}${startEvent.processId ? ` · PID ${startEvent.processId}` : ''}`,
           level: 'info',
           workspace: workspacePath,
+          taskSummary: taskName,
         });
       } catch (error) {
         log(`通知 VS Code 任务开始失败：${errorMessage(error)}`);
@@ -1636,6 +1987,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         body: `来源：${source}\n退出码：${exitCode ?? '未知'}`,
         level: failed ? 'error' : 'success',
         workspace: workspacePath,
+        taskSummary: taskName,
       });
     } catch (error) {
       log(`通知 VS Code 任务结束失败：${errorMessage(error)}`);
@@ -1654,11 +2006,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     credChangeTimer = setTimeout(() => {
       credChangeTimer = undefined;
       logFn('credentials.json 已变化，重新加载飞书凭证 / 白名单');
-      if (bridge) {
-        void bridge.applySettings().then(() => refreshAll());
-      } else {
-        refreshAll();
-      }
+      void applyBridgeSettings().then(() => refreshAll());
     }, 400);
   });
   context.subscriptions.push({
@@ -1669,24 +2017,56 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     },
   });
 
-  // Become primary or wait for the primary window to go away.
-  await becomePrimary();
-  if (!isPrimary) startTakeoverPolling();
-  handoffTimer = setInterval(() => void handleHandoffRequest(), 2000);
-  handoffTimer.unref?.();
-  log(
-    `Agent 飞书桥 v${BRIDGE_VERSION} 已${isPrimary ? '启动（主窗口）' : '待命（另一个窗口正在运行）'} · home=${bridgeHomeDir} · 工作区=${getWorkspaces().map((w) => w.name).join(', ') || '(无)'}`,
-  );
-  refreshAll();
-  // A freshly loaded window takes over the shared Feishu connection automatically when the
-  // current holder is idle, so the window you just reloaded/opened is the one holding it.
-  if (!isPrimary) {
-    if (primaryHasActiveTasks()) {
-      log('主窗口当前有任务运行中，本窗口保持共享连接（需要时可点「把飞书连接切到本窗口」手动切换）');
-    } else if (getWorkspaces().length) {
-      log('本窗口已激活且当前没有运行中的任务，自动把飞书连接切到本窗口…');
-      void takeoverPrimary();
+  // Prefer the standalone execution core (daemon/sidecar): it can be restarted
+  // independently for hot updates without reloading any VS Code window.
+  let daemonMode = false;
+  if (daemonEnabled()) {
+    daemonMode = await ensureDaemonRunning();
+    if (daemonMode && daemonClient) {
+      bridge = daemonClient;
+      isPrimary = true;
+      daemonClient.startPolling(handleDaemonUpdate, 1500);
+      watchDaemonScript();
+      try {
+        const settings = syncDaemonSettingsFile();
+        await daemonClient.updateSettings(settings);
+      } catch (error) {
+        log(`同步设置到执行核心失败：${errorMessage(error)}`);
+      }
+    } else {
+      log('执行核心不可用，回退到内嵌模式');
     }
+  }
+  if (!daemonMode) {
+    // Embedded mode: become primary or wait for the primary window to go away.
+    await becomePrimary();
+    if (!isPrimary) startTakeoverPolling();
+    handoffTimer = setInterval(() => void handleHandoffRequest(), 2000);
+    handoffTimer.unref?.();
+    log(
+      `Agent 飞书桥 v${BRIDGE_VERSION} 已${isPrimary ? '启动（主窗口）' : '待命（另一个窗口正在运行）'} · home=${bridgeHomeDir} · 工作区=${getWorkspaces().map((w) => w.name).join(', ') || '(无)'}`,
+    );
+    refreshAll();
+    // A freshly loaded window takes over the shared Feishu connection automatically when the
+    // current holder is idle, so the window you just reloaded/opened is the one holding it.
+    if (!isPrimary) {
+      if (primaryHasActiveTasks()) {
+        log('主窗口当前有任务运行中，本窗口保持共享连接（需要时可点「把飞书连接切到本窗口」手动切换）');
+      } else if (getWorkspaces().length) {
+        log('本窗口已激活且当前没有运行中的任务，自动把飞书连接切到本窗口…');
+        void takeoverPrimary();
+      }
+    }
+  } else {
+    try {
+      await daemonClient?.refreshNow();
+    } catch {
+      /* polling will retry */
+    }
+    log(
+      `Agent 飞书桥 v${BRIDGE_VERSION} 已连接执行核心（daemon PID ${daemonClient?.daemonPid ?? '?'}） · home=${bridgeHomeDir} · 工作区=${getWorkspaces().map((w) => w.name).join(', ') || '(无)'}`,
+    );
+    refreshAll();
   }
 
   context.subscriptions.push({
@@ -1712,7 +2092,17 @@ export async function deactivate(): Promise<void> {
   lockGuardTimer = undefined;
   if (prefWaitTimer) clearTimeout(prefWaitTimer);
   prefWaitTimer = undefined;
-  if (bridge) {
+  if (daemonClient) {
+    // The daemon keeps running across VS Code window reloads; just detach this UI client.
+    daemonClient.stopPolling();
+    daemonClient = undefined;
+    bridge = undefined;
+    isPrimary = false;
+    if (daemonScriptWatcherPath) {
+      fs.unwatchFile(daemonScriptWatcherPath);
+      daemonScriptWatcherPath = '';
+    }
+  } else if (bridge) {
     await stepDown();
   } else if (isPrimary) {
     isPrimary = false;

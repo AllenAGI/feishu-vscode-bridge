@@ -34,6 +34,27 @@ function configFile() {
   return path.join(home, 'data', 'mobile-lan.json');
 }
 
+function expandHome(dir) {
+  const raw = String(dir || '').trim();
+  if (!raw) return '';
+  if (raw === '~') return os.homedir();
+  if (raw.startsWith('~/')) return path.join(os.homedir(), raw.slice(2));
+  return path.resolve(raw);
+}
+
+export function normalizeFilesConfig(raw) {
+  if (!raw || typeof raw !== 'object' || raw.enabled === false) return null;
+  const externalPort = Number(raw.externalPort);
+  if (!Number.isInteger(externalPort) || externalPort <= 0 || externalPort > 65535) return null;
+  const rawPrefix = String(raw.prefix || '/_files/').trim() || '/_files/';
+  const prefix = `/${rawPrefix.replace(/^\/+|\/+$/g, '')}/`;
+  const roots = (Array.isArray(raw.roots) && raw.roots.length ? raw.roots : ['~/videos'])
+    .map(expandHome)
+    .filter(Boolean);
+  if (!roots.length) return null;
+  return { externalPort, prefix, roots };
+}
+
 export function loadConfig() {
   try {
     const raw = JSON.parse(fs.readFileSync(configFile(), 'utf8'));
@@ -56,10 +77,196 @@ export function loadConfig() {
       if (listen > 65535) continue;
       ports[internal] = { internal, external, listen };
     }
-    return { host, ports };
+    return { host, ports, files: normalizeFilesConfig(raw?.files) };
   } catch {
-    return { host: '', ports: {} };
+    return { host: '', ports: {}, files: null };
   }
+}
+
+const MIME_TYPES = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.pdf': 'application/pdf',
+};
+
+function mediaUrlForPath(absPath, config) {
+  const files = config?.files;
+  if (!files || !config?.host) return undefined;
+  const resolved = path.resolve(absPath);
+  for (const root of files.roots) {
+    if (resolved === root || resolved.startsWith(`${root}${path.sep}`)) {
+      const rel = path.relative(root, resolved);
+      if (!rel || rel.startsWith('..')) continue;
+      const encoded = rel.split(path.sep).map((seg) => encodeURIComponent(seg)).join('/');
+      return `http://${String(config.host).trim()}:${files.externalPort}${files.prefix}${encoded}`;
+    }
+  }
+  return undefined;
+}
+
+function rewriteFileLinksInText(text, config) {
+  if (!text || !config?.host || !config?.files) return text;
+  let out = String(text).replace(/(file:\/\/(?:localhost)?)([^\s()<>"'`\]，。；;]+)/gi, (match, _prefix, rawPath) => {
+    let decoded = rawPath;
+    try {
+      decoded = decodeURIComponent(rawPath);
+    } catch {
+      /* keep raw */
+    }
+    return mediaUrlForPath(decoded, config) ?? match;
+  });
+  out = out.replace(/(\]\(\s*)((?:~\/|\/)[^)\s]+)(\s*\))/g, (match, lead, rawPath, tail) => {
+    const abs = expandHome(rawPath);
+    const url = abs ? mediaUrlForPath(abs, config) : undefined;
+    return url ? `${lead}${url}${tail}` : match;
+  });
+  return out;
+}
+
+function sendText(res, status, text) {
+  if (res.writableEnded) return;
+  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(text);
+}
+
+function serveLocalFile(req, res, filePath) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    sendText(res, 404, 'Not found');
+    return;
+  }
+  const total = stat.size;
+  const type = MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+  const baseHeaders = {
+    'content-type': type,
+    'accept-ranges': 'bytes',
+    'cache-control': 'no-cache',
+    'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(path.basename(filePath))}`,
+    'x-content-type-options': 'nosniff',
+  };
+  const method = String(req.method || 'GET').toUpperCase();
+  const rangeHeader = req.headers.range;
+  if (rangeHeader) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+    if (match) {
+      let start;
+      let end;
+      if (match[1] === '' && match[2] !== '') {
+        const suffix = Number(match[2]);
+        start = Math.max(0, total - suffix);
+        end = total - 1;
+      } else {
+        start = Number(match[1]);
+        end = match[2] === '' ? total - 1 : Math.min(total - 1, Number(match[2]));
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= total) {
+        res.writeHead(416, { ...baseHeaders, 'content-range': `bytes */${total}` });
+        res.end();
+        return;
+      }
+      res.writeHead(206, {
+        ...baseHeaders,
+        'content-range': `bytes ${start}-${end}/${total}`,
+        'content-length': String(end - start + 1),
+      });
+      if (method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(filePath, { start, end });
+      stream.on('error', () => {
+        try {
+          res.destroy();
+        } catch {
+          /* ignore */
+        }
+      });
+      stream.pipe(res);
+      return;
+    }
+  }
+  res.writeHead(200, { ...baseHeaders, 'content-length': String(total) });
+  if (method === 'HEAD') {
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(filePath);
+  stream.on('error', () => {
+    try {
+      res.destroy();
+    } catch {
+      /* ignore */
+    }
+  });
+  stream.pipe(res);
+}
+
+export function tryHandleFileRequest(req, res, config, mapping) {
+  const files = config?.files;
+  if (!files || !config?.host || Number(mapping.external) !== files.externalPort) return false;
+  let url;
+  try {
+    url = new URL(req.url || '/', 'http://127.0.0.1');
+  } catch {
+    return false;
+  }
+  if (!url.pathname.startsWith(files.prefix)) return false;
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    sendText(res, 405, 'Method Not Allowed');
+    return true;
+  }
+  let rel;
+  try {
+    rel = decodeURIComponent(url.pathname.slice(files.prefix.length));
+  } catch {
+    sendText(res, 400, 'Bad path');
+    return true;
+  }
+  if (!rel || rel.includes('\0') || rel.endsWith('/')) {
+    sendText(res, 404, 'Not found');
+    return true;
+  }
+  if (rel.split(/[\\/]+/).some((seg) => seg === '..')) {
+    sendText(res, 403, 'Forbidden');
+    return true;
+  }
+  for (const root of files.roots) {
+    const candidate = path.resolve(root, rel.replace(/^\/+/, ''));
+    if (candidate !== root && !candidate.startsWith(`${root}${path.sep}`)) continue;
+    try {
+      if (fs.statSync(candidate).isFile()) {
+        serveLocalFile(req, res, candidate);
+        return true;
+      }
+    } catch {
+      /* try next root */
+    }
+  }
+  sendText(res, 404, 'Not found');
+  return true;
 }
 
 export function rewriteText(text, config) {
@@ -81,6 +288,8 @@ export function rewriteText(text, config) {
     if (!mapped) return match;
     return `${host}:${mapped.external}`;
   });
+  // Local file/media links (file:///home/... or markdown absolute paths) -> LAN file gateway.
+  out = rewriteFileLinksInText(out, config);
   return out;
 }
 
@@ -98,6 +307,7 @@ export function createProxyServer(mapping) {
       res.end('mobile-lan.json is not configured');
       return;
     }
+    if (tryHandleFileRequest(req, res, config, mapping)) return;
     const targetPort = mapping.internal;
     const originalOrigin = req.headers.origin;
     const headers = { ...req.headers };
@@ -179,6 +389,11 @@ export function startProxies() {
   if (!config.host || !Object.keys(config.ports).length) {
     console.error(`[mobile-lan-proxy] no valid mappings in ${configFile()}`);
     process.exit(1);
+  }
+  if (config.files) {
+    console.log(
+      `[mobile-lan-proxy] files ${config.files.prefix} on :${config.files.externalPort} roots=${config.files.roots.join(',')}`,
+    );
   }
   const servers = [];
   for (const mapping of Object.values(config.ports)) {

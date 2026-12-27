@@ -38,6 +38,15 @@ export function startApiServer(opts: ApiServerOptions): Promise<ApiServer> {
         try {
           const method = (req.method ?? 'GET').toUpperCase();
           const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+          // Reject DNS-rebinding / non-loopback Host headers even though we bind 127.0.0.1.
+          const rawHost = String(req.headers.host ?? '').trim().toLowerCase();
+          if (rawHost) {
+            const hostname = rawHost.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+            if (!['127.0.0.1', 'localhost', '::1'].includes(hostname)) {
+              send(res, 403, { ok: false, error: '只允许本机（127.0.0.1/localhost）访问' }, 'application/json');
+              return;
+            }
+          }
           const auth = req.headers.authorization ?? '';
           if (auth !== `Bearer ${opts.token}`) {
             send(res, 401, { ok: false, error: '未授权：缺少或错误的 API token（请使用 feishu-bridge CLI 调用）' }, 'application/json');

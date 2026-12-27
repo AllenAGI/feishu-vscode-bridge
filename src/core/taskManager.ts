@@ -7,6 +7,7 @@ import { parseAgentLine } from './agentParsers.ts';
 import type { RemoteExecHandle, RemoteExecRequest } from './remoteExec.ts';
 import type { BridgeSettings, Task, TaskInput, TaskStatus, WorkspaceInfo } from './types.ts';
 import { ensureDirSync, tail, truncate, writeFileAtomicSync } from './util.ts';
+import { workspaceBindingKey } from './workspaces.ts';
 
 interface RunningEntry {
   child?: ChildProcess;
@@ -37,6 +38,42 @@ export interface TaskManagerOptions {
 }
 
 const MAX_STORED_TASKS = 300;
+
+/** Kill the child and its whole process tree (POSIX process group / Windows taskkill /T). */
+function killProcessTree(child: ChildProcess, pid: number | undefined, force: boolean): void {
+  if (process.platform === 'win32') {
+    if (pid) {
+      try {
+        spawn('taskkill', ['/pid', String(pid), '/T', ...(force ? ['/F'] : [])], {
+          stdio: 'ignore',
+          windowsHide: true,
+        }).unref();
+        return;
+      } catch {
+        /* fall through to child.kill */
+      }
+    }
+    try {
+      child.kill(force ? 'SIGKILL' : 'SIGTERM');
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  if (pid) {
+    try {
+      process.kill(-pid, force ? 'SIGKILL' : 'SIGTERM');
+      return;
+    } catch {
+      /* fall through */
+    }
+  }
+  try {
+    child.kill(force ? 'SIGKILL' : 'SIGTERM');
+  } catch {
+    /* ignore */
+  }
+}
 
 export class TaskManager extends EventEmitter {
   dataDir: string;
@@ -210,10 +247,21 @@ export class TaskManager extends EventEmitter {
     }
   }
 
-  private resolveWorkspace(workspacePath?: string): WorkspaceInfo {
+  private resolveWorkspace(workspacePath?: string, workspaceKey?: string): WorkspaceInfo {
     const workspaces = this.opts.getWorkspaces();
     if (!workspaces.length) {
       throw new Error('VS Code 当前没有打开任何项目文件夹，请先在 VS Code 里打开工作区。');
+    }
+    const wantedKey = String(workspaceKey ?? '').trim();
+    if (wantedKey) {
+      const byKey = workspaces.find((w) => workspaceBindingKey(w) === wantedKey);
+      if (byKey) return byKey;
+      // Extra virtual workspaces use their path as key; a path key may also refer to a
+      // real workspace whose exact path matches (never let it silently become terminal-cli).
+      if (path.isAbsolute(wantedKey)) {
+        const exact = workspaces.find((w) => path.resolve(w.path) === path.resolve(wantedKey));
+        if (exact) return exact;
+      }
     }
     if (!workspacePath) return workspaces[0];
     const exact = workspaces.find((w) => w.path === workspacePath);
@@ -243,6 +291,7 @@ export class TaskManager extends EventEmitter {
     workspace: string,
     taskId: number,
     resumeSessionId?: string,
+    sessionSource?: string,
   ): { command: string; args: string[] } {
     const settings = this.opts.getSettings();
     let command: string;
@@ -301,8 +350,12 @@ export class TaskManager extends EventEmitter {
           ];
     } else if (agent === 'antigravity') {
       command = 'agy';
+      // VS Code sessions live in ~/.gemini/antigravity (hub profile); terminal
+      // CLI sessions use the default ~/.gemini/antigravity-cli profile.
+      const profile = sessionSource === 'vscode' ? ['--app_data_dir=antigravity'] : [];
       template = resumeSessionId
         ? [
+            ...profile,
             '--output-format',
             'stream-json',
             '--dangerously-skip-permissions',
@@ -310,7 +363,7 @@ export class TaskManager extends EventEmitter {
             resumeSessionId,
             '-p={prompt}',
           ]
-        : ['--output-format', 'stream-json', '--dangerously-skip-permissions', '-p={prompt}'];
+        : [...profile, '--output-format', 'stream-json', '--dangerously-skip-permissions', '-p={prompt}'];
     } else {
       command = settings.customCommand || 'claude';
       template = Array.isArray(settings.customArgs) && settings.customArgs.length ? settings.customArgs : ['-p', '{prompt}'];
@@ -332,15 +385,21 @@ export class TaskManager extends EventEmitter {
     const prompt = String(input.prompt ?? '').trim();
     if (!prompt) throw new Error('任务内容不能为空');
     const settings = this.opts.getSettings();
-    const ws = this.resolveWorkspace(input.workspacePath);
+    const ws = this.resolveWorkspace(input.workspacePath, input.workspaceKey);
     const agent = input.agent || settings.agent || 'claude';
     const id = this.nextId;
     this.nextId += 1;
+    const scope = input.scopeId || input.chatId;
+    const sessionKey = scope ? `${scope}|${ws.path}|${agent}` : undefined;
+    const resumedSessionId =
+      input.resumeSessionId ??
+      (sessionKey && settings.keepSessionHistory !== false ? this.sessions.get(sessionKey)?.sessionId : undefined);
     const task: Task = {
       id,
       prompt,
       workspace: ws.path,
       workspaceName: ws.name,
+      workspaceKey: workspaceBindingKey(ws),
       windowId: ws.windowId,
       agent,
       status: 'queued',
@@ -348,12 +407,15 @@ export class TaskManager extends EventEmitter {
       logFile: path.join(this.logsDir, `task-${id}.log`),
       source: input.source,
       chatId: input.chatId,
-      scopeId: input.scopeId || input.chatId,
+      scopeId: scope,
       threadId: input.threadId,
       sourceMessageId: input.sourceMessageId,
       replyChatId: input.replyChatId,
       senderOpenId: input.senderOpenId,
       resumeSessionId: input.resumeSessionId,
+      sessionMode: resumedSessionId ? 'resume' : 'new',
+      resumedSessionId,
+      sessionSource: input.sessionSource,
     };
     try {
       fs.writeFileSync(
@@ -395,17 +457,19 @@ export class TaskManager extends EventEmitter {
     task.timedOut = false;
     task.steps = [];
     task.progress = '正在启动 Agent…';
-    this.saveNow();
-    this.emitTask(task, 'started');
-
     const scope = task.scopeId || task.chatId;
     const sessionKey = scope ? `${scope}|${task.workspace}|${task.agent}` : undefined;
     const resumeSessionId =
       task.resumeSessionId ??
       (sessionKey && settings.keepSessionHistory !== false ? this.sessions.get(sessionKey)?.sessionId : undefined);
+    task.sessionMode = resumeSessionId ? 'resume' : 'new';
+    task.resumedSessionId = resumeSessionId;
+    this.saveNow();
+    this.emitTask(task, 'started');
+
     let resolved: { command: string; args: string[] };
     try {
-      resolved = this.resolveAgent(task.agent, task.prompt, task.workspace, task.id, resumeSessionId);
+      resolved = this.resolveAgent(task.agent, task.prompt, task.workspace, task.id, resumeSessionId, task.sessionSource);
     } catch (error) {
       task.status = 'failed';
       task.error = `无法准备 Agent 命令：${String(error)}`;
@@ -417,6 +481,10 @@ export class TaskManager extends EventEmitter {
     }
 
     this.appendLog(task, `\n===== ${new Date().toISOString()} 启动：${resolved.command} ${resolved.args.map((a) => (a === task.prompt ? '<prompt>' : a)).join(' ')} =====`);
+    this.appendLog(
+      task,
+      resumeSessionId ? `会话：续接已有会话 ${resumeSessionId}（未新建会话）` : '会话：新建会话（没有可续接的历史会话）',
+    );
 
     const extraEnv: Record<string, string> = {
       ...(this.opts.extraEnv ? this.opts.extraEnv() : {}),
@@ -427,10 +495,11 @@ export class TaskManager extends EventEmitter {
     };
 
     // Route to another VS Code window when the chosen workspace belongs to it.
+    // Embedded mode: run local when the task has no owning window or belongs to this window.
+    // Daemon mode (localWindowId undefined): daemon has no VS Code window, so any task
+    // carrying an owning windowId must be routed to that window's WindowAgent.
     const remoteWindowId =
-      task.windowId && this.opts.localWindowId && task.windowId !== this.opts.localWindowId
-        ? task.windowId
-        : undefined;
+      task.windowId && task.windowId !== this.opts.localWindowId ? task.windowId : undefined;
     if (remoteWindowId) {
       if (!this.opts.execRemote) {
         task.status = 'failed';
@@ -503,26 +572,8 @@ export class TaskManager extends EventEmitter {
     this.running.set(task.id, entry);
 
     const pid = child.pid;
-    entry.killFn = () => {
-      try {
-        if (process.platform !== 'win32' && pid) process.kill(-pid, 'SIGTERM');
-        else child.kill('SIGTERM');
-      } catch {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          /* ignore */
-        }
-      }
-    };
-    entry.killForceFn = () => {
-      try {
-        if (process.platform !== 'win32' && pid) process.kill(-pid, 'SIGKILL');
-        else child.kill('SIGKILL');
-      } catch {
-        /* ignore */
-      }
-    };
+    entry.killFn = () => killProcessTree(child, pid, false);
+    entry.killForceFn = () => killProcessTree(child, pid, true);
 
     this.startTimeout(task, entry, settings);
 
@@ -690,7 +741,7 @@ export class TaskManager extends EventEmitter {
     } else if (code === 0 && !resultIsError) {
       status = 'succeeded';
       const finalResult = (task.result || entry.finalText || (task.agent === 'custom' ? stdoutTail : '')).trim();
-      task.result = truncate(finalResult || '(任务完成，无输出)', 20000);
+      task.result = finalResult || '(任务完成，无输出)';
       task.error = undefined;
     } else {
       status = 'failed';
@@ -700,7 +751,7 @@ export class TaskManager extends EventEmitter {
         stderrTail ||
         stdoutTail ||
         `进程退出码 ${code}${signal ? `，信号 ${signal}` : ''}`;
-      task.error = truncate(rawError.trim(), 4000);
+      task.error = truncate(rawError.trim(), 20000);
       if (resultIsError) task.result = undefined;
     }
     task.status = status;
@@ -752,6 +803,7 @@ export class TaskManager extends EventEmitter {
     return this.enqueue({
       prompt: old.prompt,
       workspacePath: old.workspace,
+      workspaceKey: old.workspaceKey,
       agent: old.agent,
       source: old.source,
       chatId: old.chatId,
@@ -777,19 +829,24 @@ export class TaskManager extends EventEmitter {
     this.setCardMessages(id, [messageId]);
   }
 
-  setCardMessages(id: number, messageIds: string[]): void {
+  setCardMessages(id: number, messageIds: string[], cardChatIds?: string[]): void {
     const task = this.getTask(id);
     const ids = messageIds.filter((x): x is string => typeof x === 'string' && !!x);
     if (!task || !ids.length) return;
     task.cardMessageIds = [...new Set(ids)];
     task.cardMessageId = task.cardMessageIds[0];
+    if (Array.isArray(cardChatIds)) {
+      task.cardChatIds = [...new Set(cardChatIds.filter((x): x is string => typeof x === 'string' && !!x))];
+    }
     this.saveNow();
   }
 
-  getLog(task: Task, maxChars = 4000): string {
+  /** Read a task log. Without maxChars the full log is returned untruncated. */
+  getLog(task: Task, maxChars?: number): string {
     try {
       if (!fs.existsSync(task.logFile)) return '（暂无日志）';
-      return tail(fs.readFileSync(task.logFile, 'utf8'), maxChars);
+      const text = fs.readFileSync(task.logFile, 'utf8');
+      return typeof maxChars === 'number' && maxChars > 0 ? tail(text, maxChars) : text;
     } catch (error) {
       return `读取日志失败：${String(error)}`;
     }
@@ -836,7 +893,8 @@ export class TaskManager extends EventEmitter {
       let args: string[];
       if (parent.agent === 'claude') {
         command = 'claude';
-        args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--', prompt];
+        const forkArgs = parent.sessionId ? ['--resume', parent.sessionId, '--fork-session'] : [];
+        args = ['-p', ...forkArgs, '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--', prompt];
       } else if (parent.agent === 'codex') {
         command = 'codex';
         args = ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only', '-c', 'approval_policy=never', '--', prompt];
@@ -913,11 +971,8 @@ export class TaskManager extends EventEmitter {
           return;
         }
         if (code === 0) {
-          const text = truncate(
-            (finalText || (parent.agent === 'custom' ? tailOut || lastText : lastText)).trim() || '(Side question 没有输出)',
-            12000,
-          );
-          this.appendLog(parent, `Side question 回答：\n${truncate(text, 3000)}`);
+          const text = (finalText || (parent.agent === 'custom' ? tailOut || lastText : lastText)).trim() || '(Side question 没有输出)';
+          this.appendLog(parent, `Side question 回答：\n${text}`);
           resolve({ ok: true, text });
           return;
         }
@@ -962,16 +1017,7 @@ export class TaskManager extends EventEmitter {
       timer = setTimeout(() => {
         if (finished) return;
         errorText = `Side question 超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`;
-        try {
-          if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGTERM');
-          else child.kill('SIGTERM');
-        } catch {
-          try {
-            child.kill('SIGTERM');
-          } catch {
-            /* ignore */
-          }
-        }
+        killProcessTree(child, child.pid, false);
         finish(null, null);
       }, timeoutMs);
       timer.unref?.();
@@ -992,16 +1038,7 @@ export class TaskManager extends EventEmitter {
     if (this.disposed) return;
     this.disposed = true;
     for (const child of [...this.sideChildren]) {
-      try {
-        if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGTERM');
-        else child.kill('SIGTERM');
-      } catch {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          /* ignore */
-        }
-      }
+      killProcessTree(child, child.pid, false);
     }
     this.sideChildren.clear();
     const active = [...this.running.entries()];

@@ -12,6 +12,7 @@ Codex passes the completion event JSON as the last argv and/or stdin:
 - Sends thread-id + cwd to the bridge so quoting the card later resumes via `codex exec resume`.
 """
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -40,23 +41,69 @@ def read_event():
         return {}
 
 
-def find_cwd_by_thread(thread_id: str) -> str:
+def find_transcript_by_thread(thread_id: str) -> str:
     if not thread_id:
         return ""
     pattern = os.path.expanduser(f"~/.codex/sessions/*/*/*/*{thread_id}*.jsonl")
-    for file_path in sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True):
-        try:
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                first = json.loads(f.readline())
-            cwd = ((first.get("payload") or {}).get("cwd") or "").strip()
-            if cwd:
-                return str(cwd)
-        except Exception:
-            continue
+    files = sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)
+    return files[0] if files else ""
+
+
+def find_cwd_by_thread(thread_id: str) -> str:
+    file_path = find_transcript_by_thread(thread_id)
+    if not file_path:
+        return ""
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            first = json.loads(f.readline())
+        cwd = ((first.get("payload") or {}).get("cwd") or "").strip()
+        if cwd:
+            return str(cwd)
+    except Exception:
+        pass
     return ""
 
 
-def claim_notify(key: str, window: float = 90.0) -> bool:
+def text_from_content(content) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        return "\n".join(p.strip() for p in parts if p.strip())
+    return ""
+
+
+def transcript_turn_marker(path: str) -> str:
+    if not path or not os.path.isfile(path):
+        return ""
+    last = ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                typ = rec.get("type")
+                payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+                if typ == "event_msg" and payload.get("type") == "user_message":
+                    last = str(payload.get("message") or "")
+                elif typ == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
+                    last = text_from_content(payload.get("content"))
+    except Exception:
+        return ""
+    return hashlib.sha1(last.encode("utf-8")).hexdigest()[:16] if last else ""
+
+
+def claim_notify(key: str, window: float = 300.0) -> bool:
     """Best-effort cross-script dedup (Codex legacy notify program + Stop hook)."""
     if not key:
         return True
@@ -88,6 +135,28 @@ def claim_notify(key: str, window: float = 90.0) -> bool:
     return True
 
 
+def extract_task_overview(data: dict, max_len: int = 200) -> str:
+    """Codex completion event includes the turn's user messages as input-messages."""
+    inputs = data.get("input-messages")
+    if not isinstance(inputs, list):
+        inputs = data.get("input_messages")
+    if isinstance(inputs, list):
+        for item in reversed(inputs):
+            if isinstance(item, str):
+                text = item.strip()
+            elif isinstance(item, dict):
+                text = str(item.get("text") or item.get("content") or "").strip()
+            else:
+                text = ""
+            if not text:
+                continue
+            one = " ".join(text.split())
+            if not one:
+                continue
+            return one if len(one) <= max_len else one[: max_len - 1] + "…"
+    return ""
+
+
 def main() -> int:
     if os.environ.get("FEISHU_BRIDGE_TASK_ID"):
         return 0
@@ -98,13 +167,46 @@ def main() -> int:
     thread_id = str(data.get("thread-id") or data.get("thread_id") or data.get("session_id") or "").strip()
     cwd = str(data.get("cwd") or data.get("workspace") or "").strip() or find_cwd_by_thread(thread_id) or os.getcwd()
     summary = str(data.get("last-assistant-message") or data.get("last_assistant_message") or "").strip()
-    if len(summary) > 2600:
-        summary = summary[:2599] + "…"
     if not summary:
         summary = "（本轮没有文本回复）"
+    transcript = str(data.get("transcript_path") or data.get("transcriptPath") or "").strip() or find_transcript_by_thread(thread_id)
+    task_summary = extract_task_overview(data) or ""
+    if not task_summary:
+        # Fallback: read the task overview from the transcript's last user message.
+        try:
+            raw_lines = open(transcript, "r", encoding="utf-8", errors="ignore").read().splitlines() if transcript else []
+            for line in reversed(raw_lines):
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                rec = json.loads(line)
+                typ = rec.get("type")
+                payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+                text = ""
+                if typ == "event_msg" and payload.get("type") == "user_message":
+                    text = str(payload.get("message") or "")
+                elif typ == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
+                    text = text_from_content(payload.get("content"))
+                if text.strip() and not text.lstrip().startswith(("# AGENTS.md", "<INSTRUCTIONS>", "<environment_context")):
+                    task_summary = " ".join(text.split())
+                    break
+        except Exception:
+            pass
+    task_summary = task_summary or "（未读取到任务内容）"
     folder = os.path.basename(cwd.rstrip("/")) or cwd
-    title = f"Codex 完成（终端） · {folder}"
-    body = f"**来源**：终端 · Codex CLI\n\n**工作区**：`{cwd}`\n\n{summary}"
+    session_title = f" · 会话 {thread_id[:8]}" if thread_id else ""
+    session_line = f"**会话**：`{thread_id}`" if thread_id else "**会话**：（未知）"
+    title = f"Codex 完成（终端） · {folder}{session_title}"
+    body = (
+        f"**来源**：终端 · Codex CLI\n\n"
+        f"**工作区**：`{cwd}`\n\n"
+        f"{session_line}\n\n"
+        f"**任务概述**：{task_summary}\n\n"
+        f"{summary}"
+    )
+    turn_id = str(data.get("turn-id") or data.get("turn_id") or data.get("turnId") or "").strip()
+    marker = turn_id or transcript_turn_marker(transcript) or hashlib.sha1(task_summary.encode("utf-8")).hexdigest()[:16]
+    turn_key = f"codex|{thread_id}|{marker}"
     payload = {
         "title": title,
         "body": body,
@@ -113,10 +215,11 @@ def main() -> int:
         "sessionId": thread_id,
         "agent": "codex",
         "source": "terminal",
+        "taskSummary": task_summary,
+        "turnKey": turn_key,
     }
-    turn_id = str(data.get("turn-id") or data.get("turn_id") or "").strip()
-    key = f"codex|{thread_id}|{turn_id or body[-200:]}" if thread_id else ""
-    if not os.environ.get("FEISHU_HOOK_DRY_RUN") and not claim_notify(key):
+    content_key = f"{turn_key}|{hashlib.sha1((title + chr(10) + body).encode('utf-8')).hexdigest()[:12]}"
+    if not os.environ.get("FEISHU_HOOK_DRY_RUN") and not claim_notify(content_key):
         return 0
     if os.environ.get("FEISHU_HOOK_DRY_RUN"):
         sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
@@ -124,13 +227,37 @@ def main() -> int:
     cli = shutil.which("feishu-bridge") or os.path.expanduser("~/.local/bin/feishu-bridge")
     if not os.path.exists(cli):
         return 0
-    args = [cli, "notify", title, body, "--level", "success", "--workspace", cwd, "--agent", "codex", "--source", "terminal"]
+    args = [
+        cli,
+        "notify",
+        title,
+        body,
+        "--level",
+        "success",
+        "--workspace",
+        cwd,
+        "--agent",
+        "codex",
+        "--source",
+        "terminal",
+        "--task-summary",
+        task_summary,
+        "--turn-key",
+        turn_key,
+    ]
     if thread_id:
         args += ["--session-id", thread_id]
     try:
-        subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=False)
+        import sys as _sys
+        _sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        from feishu_hook_common import send_or_update
+
+        send_or_update(payload, args)
     except Exception:
-        pass
+        try:
+            subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=False)
+        except Exception:
+            pass
     return 0
 
 

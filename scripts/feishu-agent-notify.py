@@ -16,6 +16,8 @@ and can later be quoted to continue that session.
   prints {"decision":"allow","reason":""} for antigravity (unless dry-run).
 """
 import argparse
+import glob
+import hashlib
 import json
 import os
 import shutil
@@ -47,7 +49,7 @@ def read_payload() -> dict:
         return {}
 
 
-def read_jsonl_tail(path: str, limit: int = 3 * 1024 * 1024):
+def read_jsonl_tail(path: str, limit: int = 16 * 1024 * 1024):
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as fh:
@@ -178,6 +180,106 @@ def antigravity_summary_from_transcript(path: str) -> str:
     return ""
 
 
+def normalize_overview(text: str, max_len: int = 200) -> str:
+    one = " ".join(str(text or "").split())
+    if not one:
+        return ""
+    return one if len(one) <= max_len else one[: max_len - 1] + "…"
+
+
+def clean_codex_user_prompt(text: str) -> str:
+    t = str(text or "").strip()
+    if not t:
+        return ""
+    head = t.lstrip()
+    for prefix in (
+        "# AGENTS.md instructions",
+        "<INSTRUCTIONS>",
+        "<environment_context",
+        "<user_instructions",
+        "<permissions",
+        "<collaboration_mode",
+        "<skills",
+    ):
+        if head.startswith(prefix):
+            return ""
+    return normalize_overview(t)
+
+
+def codex_task_overview_from_transcript(path: str) -> str:
+    if not path or not os.path.isfile(path):
+        return ""
+    for record in read_jsonl_tail(path):
+        typ = record.get("type")
+        payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+        if typ == "event_msg" and payload.get("type") == "user_message":
+            text = clean_codex_user_prompt(str(payload.get("message") or ""))
+            if text:
+                return text
+        if typ == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
+            text = clean_codex_user_prompt(text_from_content(payload.get("content")))
+            if text:
+                return text
+    return ""
+
+
+def find_codex_transcript(session_id: str) -> str:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    pattern = os.path.expanduser(f"~/.codex/sessions/*/*/*/*{sid}*.jsonl")
+    files = sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)
+    return files[0] if files else ""
+
+
+def codex_transcript_turn_marker(path: str) -> str:
+    """Stable marker for the last user message in a Codex transcript (used when turn_id is absent)."""
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(0)
+            lines = fh.read(size).decode("utf-8", "ignore").splitlines()
+    except Exception:
+        return ""
+    last = ""
+    for line in lines:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+        except Exception:
+            continue
+        typ = record.get("type")
+        payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+        if typ == "event_msg" and payload.get("type") == "user_message":
+            last = str(payload.get("message") or "")
+        elif typ == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
+            last = text_from_content(payload.get("content"))
+    return hashlib.sha1(last.encode("utf-8")).hexdigest()[:16] if last else ""
+
+
+def antigravity_turn_info_from_transcript(path: str):
+    """Return (task overview, stable per-user-turn marker) from the last USER_INPUT."""
+    if not path or not os.path.isfile(path):
+        return "", ""
+    for record in read_jsonl_tail(path):
+        if record.get("type") != "USER_INPUT":
+            continue
+        text = str(record.get("content") or "").strip()
+        if not text:
+            continue
+        cleaned = text.split("<ADDITIONAL_METADATA>", 1)[0]
+        for tag in ("<USER_REQUEST>", "</USER_REQUEST>"):
+            cleaned = cleaned.replace(tag, "")
+        marker = f"{record.get('step_index', '')}:{record.get('created_at', '')}"
+        return normalize_overview(cleaned), marker
+    return "", ""
+
+
 def claim_notify(key: str, window: float = 90.0) -> bool:
     """Best-effort cross-script dedup (Codex legacy notify program + Stop hook)."""
     if not key:
@@ -210,16 +312,28 @@ def claim_notify(key: str, window: float = 90.0) -> bool:
     return True
 
 
-def dedup_key(agent: str, data: dict, payload: dict) -> str:
-    session_id = str(payload.get("sessionId") or "").strip()
-    if agent != "codex":
-        return f"{agent}|{session_id}|{data.get('hookEventName') or data.get('hook_event_name') or ''}" if session_id else ""
-    turn_id = str(data.get("turn_id") or data.get("turnId") or "").strip()
-    summary = str(payload.get("body") or "")[-200:]
-    return f"codex|{session_id}|{turn_id or summary}"
+def dedup_key(agent: str, payload: dict, turn_key: str = "") -> str:
+    """Content-level dedup: same turn + identical body is sent once; updated body for the same
+    turn still reaches the bridge, which patches the existing card in place via --turn-key."""
+    if not turn_key:
+        return ""
+    body_hash = hashlib.sha1(
+        (str(payload.get("title") or "") + chr(10) + str(payload.get("body") or "")).encode("utf-8")
+    ).hexdigest()[:12]
+    return f"{turn_key}|{body_hash}"
 
 
 def send_notify(payload: dict) -> None:
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        from feishu_hook_common import rewrite_mobile_links
+
+        if payload.get("body"):
+            payload["body"] = rewrite_mobile_links(str(payload["body"]))
+        if payload.get("taskSummary"):
+            payload["taskSummary"] = rewrite_mobile_links(str(payload["taskSummary"]))
+    except Exception:
+        pass
     if os.environ.get("FEISHU_HOOK_DRY_RUN"):
         sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         return
@@ -242,10 +356,21 @@ def send_notify(payload: dict) -> None:
     ]
     if payload.get("sessionId"):
         args += ["--session-id", payload["sessionId"]]
+    if payload.get("taskSummary"):
+        args += ["--task-summary", payload["taskSummary"]]
+    if payload.get("turnKey"):
+        args += ["--turn-key", payload["turnKey"]]
     try:
-        subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=False)
+        import sys as _sys
+        _sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        from feishu_hook_common import send_or_update
+
+        send_or_update(payload, args)
     except Exception:
-        pass
+        try:
+            subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=False)
+        except Exception:
+            pass
 
 
 def build_codex_payload(data: dict, source: str = "terminal") -> dict | None:
@@ -256,21 +381,35 @@ def build_codex_payload(data: dict, source: str = "terminal") -> dict | None:
         cwd = str(roots[0]) if roots else ""
     cwd = cwd or os.getcwd()
     summary = str(data.get("last_assistant_message") or data.get("lastAssistantMessage") or "").strip()
+    transcript = str(data.get("transcript_path") or data.get("transcriptPath") or "").strip()
+    if not transcript:
+        transcript = find_codex_transcript(session_id)
     if not summary:
-        summary = codex_summary_from_transcript(str(data.get("transcript_path") or data.get("transcriptPath") or ""))
-    if len(summary) > 2600:
-        summary = summary[:2599] + "…"
+        summary = codex_summary_from_transcript(transcript)
     if not summary:
         summary = "（本轮没有文本回复）"
+    task_summary = codex_task_overview_from_transcript(transcript) or "（未读取到任务内容）"
+    turn_id = str(data.get("turn_id") or data.get("turnId") or data.get("turn-id") or "").strip()
+    turn_marker = turn_id or codex_transcript_turn_marker(transcript) or hashlib.sha1(task_summary.encode("utf-8")).hexdigest()[:16]
     folder = os.path.basename(cwd.rstrip("/")) or cwd
+    session_title = f" · 会话 {session_id[:8]}" if session_id else ""
+    session_line = f"**会话**：`{session_id}`" if session_id else "**会话**：（未知）"
     return {
-        "title": source_title(source, "Codex", folder),
-        "body": f"**来源**：{source_label(source, 'Codex')}\n\n**工作区**：`{cwd}`\n\n{summary}",
+        "title": source_title(source, "Codex", folder) + session_title,
+        "body": (
+            f"**来源**：{source_label(source, 'Codex')}\n\n"
+            f"**工作区**：`{cwd}`\n\n"
+            f"{session_line}\n\n"
+            f"**任务概述**：{task_summary}\n\n"
+            f"{summary}"
+        ),
         "level": "success",
         "workspace": cwd,
         "sessionId": session_id,
         "agent": "codex",
         "source": source,
+        "taskSummary": task_summary,
+        "turnMarker": turn_marker,
     }
 
 
@@ -291,30 +430,48 @@ def build_antigravity_payload(data: dict, source: str = "terminal") -> dict | No
     reason = str(data.get("terminationReason") or data.get("termination_reason") or "").strip()
     transcript = str(data.get("transcriptPath") or data.get("transcript_path") or "").strip()
     summary = antigravity_summary_from_transcript(transcript)
-    if len(summary) > 2600:
-        summary = summary[:2599] + "…"
+    task_summary, turn_marker = antigravity_turn_info_from_transcript(transcript)
+    task_summary = task_summary or "（未读取到任务内容）"
     folder = os.path.basename(cwd.rstrip("/")) or cwd
+    session_title = f" · 会话 {session_id[:8]}" if session_id else ""
+    session_line = f"**会话**：`{session_id}`" if session_id else "**会话**：（未知）"
     if error or reason.upper() == "ERROR":
         detail = error or reason or "未知错误"
         return {
-            "title": source_title(source, "Antigravity", folder, error=True),
-            "body": f"**来源**：{source_label(source, 'Antigravity')}\n\n**工作区**：`{cwd}`\n\n**错误**：{detail[:2400]}",
+            "title": source_title(source, "Antigravity", folder, error=True) + session_title,
+            "body": (
+                f"**来源**：{source_label(source, 'Antigravity')}\n\n"
+                f"**工作区**：`{cwd}`\n\n"
+                f"{session_line}\n\n"
+                f"**任务概述**：{task_summary}\n\n"
+                f"**错误**：{detail}"
+            ),
             "level": "error",
             "workspace": cwd,
             "sessionId": session_id,
             "agent": "antigravity",
             "source": source,
+            "taskSummary": task_summary,
+            "turnMarker": turn_marker,
         }
     if not summary:
         summary = "（本轮没有文本回复）"
     return {
-        "title": source_title(source, "Antigravity", folder),
-        "body": f"**来源**：{source_label(source, 'Antigravity')}\n\n**工作区**：`{cwd}`\n\n{summary}",
+        "title": source_title(source, "Antigravity", folder) + session_title,
+        "body": (
+            f"**来源**：{source_label(source, 'Antigravity')}\n\n"
+            f"**工作区**：`{cwd}`\n\n"
+            f"{session_line}\n\n"
+            f"**任务概述**：{task_summary}\n\n"
+            f"{summary}"
+        ),
         "level": "success",
         "workspace": cwd,
         "sessionId": session_id,
         "agent": "antigravity",
         "source": source,
+        "taskSummary": task_summary,
+        "turnMarker": turn_marker,
     }
 
 
@@ -341,8 +498,15 @@ def main(argv=None) -> int:
     else:
         source = detect_codex_source()
         payload = build_codex_payload(data, source)
-    if payload and (os.environ.get("FEISHU_HOOK_DRY_RUN") or claim_notify(dedup_key(args.agent, data, payload))):
-        send_notify(payload)
+    if payload:
+        session_id = str(payload.get("sessionId") or "").strip()
+        marker = str(payload.get("turnMarker") or "").strip() or hashlib.sha1(
+            str(payload.get("taskSummary") or "").encode("utf-8")
+        ).hexdigest()[:16]
+        turn_key = f"{args.agent}|{session_id}|{marker}"
+        payload["turnKey"] = turn_key
+        if os.environ.get("FEISHU_HOOK_DRY_RUN") or claim_notify(dedup_key(args.agent, payload, turn_key)):
+            send_notify(payload)
     if is_antigravity and not os.environ.get("FEISHU_HOOK_DRY_RUN"):
         sys.stdout.write(json.dumps({"decision": "allow", "reason": ""}) + "\n")
     return 0

@@ -343,7 +343,7 @@ export class OpenApiTransport implements Transport {
   private static readonly REQUEST_TIMEOUT_MS = 12000;
   private static readonly SEND_RETRY_DELAYS_MS = [600, 1800];
   private static readonly RECONNECT_WATCHDOG_MS = 20000;
-  private static readonly RECENT_ID_LIMIT = 300;
+  private static readonly RECENT_ID_LIMIT = 1000;
 
   private static httpWithTimeout(): lark.HttpInstance {
     const base = lark.defaultHttpInstance;
@@ -678,7 +678,13 @@ export class OpenApiTransport implements Transport {
     if (!msg || !sender) return;
     if (sender.sender_type && sender.sender_type !== 'user') return;
     const rawMessageId = String(msg.message_id ?? '');
-    if (rawMessageId) this.rememberId(rawMessageId);
+    if (rawMessageId) {
+      if (this.recentIdSet.has(rawMessageId)) {
+        this.opts.log(`忽略重复飞书消息事件：${rawMessageId}`);
+        return;
+      }
+      this.rememberId(rawMessageId);
+    }
     const createdRaw = Number(msg.create_time);
     if (Number.isFinite(createdRaw) && createdRaw > 0) {
       this.markSeen(createdRaw < 1e12 ? createdRaw * 1000 : createdRaw);
@@ -826,6 +832,49 @@ export class OpenApiTransport implements Transport {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
     return Buffer.concat(chunks);
+  }
+
+  async sendFile(target: SendTarget, file: { buffer: Buffer; fileName: string }): Promise<string | undefined> {
+    const receiveIdType = target.receiveIdType as 'open_id' | 'chat_id' | 'user_id' | 'email';
+    const upload = await runWithRetry(
+      '飞书上传文件',
+      () =>
+        this.timedApi('飞书上传文件', async () => {
+          const result: any = await this.client.im.file.create({
+            data: {
+              file_type: 'stream',
+              file_name: file.fileName,
+              file: file.buffer,
+            },
+          });
+          if (!result?.file_key) {
+            this.checkResp(result, '上传文件');
+            throw new Error(`上传文件未返回 file_key：${JSON.stringify(result ?? {}).slice(0, 200)}`);
+          }
+          return result;
+        }),
+      this.retryOptions(),
+    );
+    const uuid = newMessageUuid();
+    const resp = await runWithRetry(
+      '飞书发送文件',
+      () =>
+        this.timedApi('飞书发送文件', async () => {
+          const result = await this.client.im.message.create({
+            params: { receive_id_type: receiveIdType },
+            data: {
+              receive_id: target.receiveId,
+              msg_type: 'file',
+              content: JSON.stringify({ file_key: upload.file_key }),
+              uuid,
+            },
+          });
+          this.checkResp(result, '发送文件');
+          return result;
+        }),
+      this.retryOptions(),
+    );
+    return resp?.data?.message_id;
   }
 
   async patchCard(messageId: string, card: object): Promise<void> {

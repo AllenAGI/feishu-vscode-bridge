@@ -4,8 +4,8 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-if (!fs.existsSync(path.join(root, 'dist', 'cli.js'))) {
-  console.error('dist/cli.js missing — run "npm run build" first.');
+if (!fs.existsSync(path.join(root, 'dist', 'cli.js')) || !fs.existsSync(path.join(root, 'dist', 'daemon.js'))) {
+  console.error('dist/cli.js or dist/daemon.js missing — run "npm run build" first.');
   process.exit(1);
 }
 const result = spawnSync(

@@ -30,6 +30,15 @@ function fail(message: string, code = 1): never {
   process.exit(code);
 }
 
+/** Session id of the agent that invoked this CLI (when not passed via --session-id). */
+function envSessionId(): string | undefined {
+  for (const key of ['CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID', 'ANTIGRAVITY_CONVERSATION_ID']) {
+    const value = String(process.env[key] ?? '').trim();
+    if (value) return value;
+  }
+  return undefined;
+}
+
 function readRuntime(): Runtime {
   if (!fs.existsSync(runtimeFile)) {
     fail(
@@ -47,7 +56,7 @@ function readRuntime(): Runtime {
   }
 }
 
-async function api(method: string, pathname: string, body?: unknown, raw = false): Promise<any> {
+async function api(method: string, pathname: string, body?: unknown, raw = false, timeoutMs = 120_000): Promise<any> {
   const runtime = readRuntime();
   const url = `http://127.0.0.1:${runtime.port}${pathname}`;
   let response: Response;
@@ -59,7 +68,7 @@ async function api(method: string, pathname: string, body?: unknown, raw = false
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     fail(
@@ -92,6 +101,15 @@ function parseError(text: string): string | null {
   } catch {
     return text || null;
   }
+}
+
+function parseAskOption(raw: string): { label: string; description?: string } {
+  const text = String(raw ?? '').trim();
+  const sep = text.indexOf('|');
+  if (sep < 0) return { label: text };
+  const label = text.slice(0, sep).trim();
+  const description = text.slice(sep + 1).trim();
+  return description ? { label, description } : { label };
 }
 
 function fmtDuration(ms?: number): string {
@@ -142,10 +160,20 @@ function printHelp(): void {
       '  feishu-bridge notify <标题> [正文] [--level info|success|error|warning] [--workspace 名称|路径]',
       '                                                向飞书推送一条状态提醒卡片',
       '        [--session-id ID] [--agent claude|codex|custom] [--source terminal|vscode|cli]',
-      '                                                附带会话上下文：以后引用这张卡片发文字即可续接该会话',
+      '        [--task-summary 任务概述] [--turn-key 轮次键]',
+      '                                                附带会话上下文与任务概述（卡片顶部和标题显示）。',
+      '                                                同一 --turn-key 的多次通知会原地更新同一张卡片，不会重复发消息。',
+      '                                                会话上下文：以后引用这张卡片发文字即可续接该会话',
       '  feishu-bridge send <标题> [正文]              同 notify',
+      '  feishu-bridge ask <问题> --option "选项1" --option "选项2" [--option "选项3|说明"]',
+      '                                                给飞书推送可点选择卡片并等待用户点选，返回所选选项',
+      '        [--detail 补充说明] [--timeout 540] [--workspace 名称|路径] [--target oc_xxx|ou_xxx]',
+      '        [--agent claude|codex|custom] [--session-id ID] [--source terminal|vscode|cli] [--no-wait]',
+      '                                                供 Agent 需要用户做决策时使用（点击结果回到调用命令）',
+      '  feishu-bridge ask-status <选择ID>             查看一条选择卡片的状态与结果',
       '  feishu-bridge list                            列出最近任务',
-      '  feishu-bridge log <任务号>                    查看任务日志',
+      '  feishu-bridge log <任务号>                    查看完整任务日志（不截断）',
+      '  feishu-bridge doctor                          本地自检：连接、工作区、Agent CLI、最近失败等',
       '  feishu-bridge stop <任务号> | --all           停止任务',
       '  feishu-bridge retry <任务号>                  重试任务',
       '  feishu-bridge simulate <消息内容>             仅 mock 模式：模拟收到一条飞书消息',
@@ -163,10 +191,21 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const flags: Record<string, string | boolean> = {};
   const positional: string[] = [];
+  const optionArgs: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--json') {
       flags.json = true;
+    } else if (arg === '--option') {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        optionArgs.push(next);
+        i += 1;
+      } else {
+        optionArgs.push('');
+      }
+    } else if (arg.startsWith('--option=')) {
+      optionArgs.push(arg.slice('--option='.length));
     } else if (arg === '-h') {
       flags.help = true;
     } else if (arg.startsWith('--')) {
@@ -194,7 +233,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === '--version' || command === '-v') {
-    process.stdout.write('feishu-bridge 0.20.7\n');
+    process.stdout.write('feishu-bridge 0.26.3\n');
     return;
   }
 
@@ -288,10 +327,18 @@ async function main(): Promise<void> {
       const body = positional.slice(2).join(' ').trim();
       const level = typeof flags.level === 'string' ? flags.level : 'info';
       const workspace = typeof flags.workspace === 'string' && flags.workspace ? flags.workspace : process.cwd();
-      const sessionId = typeof flags['session-id'] === 'string' && flags['session-id'] ? flags['session-id'] : undefined;
+      const sessionId =
+        typeof flags['session-id'] === 'string' && flags['session-id'] ? flags['session-id'] : envSessionId();
       const agent = typeof flags.agent === 'string' && flags.agent ? flags.agent : undefined;
       const source = typeof flags.source === 'string' && flags.source ? flags.source : undefined;
-      const r = await api('POST', '/notify', { title, body, level, workspace, sessionId, agent, source });
+      const taskSummary =
+        typeof flags['task-summary'] === 'string'
+          ? flags['task-summary']
+          : typeof flags.summary === 'string'
+            ? flags.summary
+            : undefined;
+      const turnKey = typeof flags['turn-key'] === 'string' && flags['turn-key'] ? flags['turn-key'] : undefined;
+      const r = await api('POST', '/notify', { title, body, level, workspace, sessionId, agent, source, taskSummary, turnKey });
       if (wantJson) {
         process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
         return;
@@ -301,6 +348,86 @@ async function main(): Promise<void> {
         return;
       }
       process.stdout.write(`已发送到飞书${r.messageId ? `（message_id: ${r.messageId}）` : ''}\n`);
+      return;
+    }
+    case 'ask': {
+      const question = positional.slice(1).join(' ').trim();
+      if (!question) fail('用法: feishu-bridge ask <问题> --option "选项1" --option "选项2" [...]');
+      const options = optionArgs.map(parseAskOption).filter((o) => o.label);
+      if (!options.length) fail('至少需要一个 --option 选项（可用 "标签|说明" 附带说明）');
+      const timeoutSeconds = Math.min(1800, Math.max(1, Math.round(Number(flags.timeout ?? 540)) || 540));
+      const wait = flags['no-wait'] !== true;
+      const taskIdEnv = Number(process.env.FEISHU_BRIDGE_TASK_ID);
+      const workspace =
+        typeof flags.workspace === 'string' && flags.workspace
+          ? flags.workspace
+          : process.env.FEISHU_BRIDGE_WORKSPACE || process.cwd();
+      const body: Record<string, unknown> = {
+        question,
+        options,
+        workspace,
+        wait,
+        timeoutSeconds,
+      };
+      if (typeof flags.detail === 'string' && flags.detail) body.detail = flags.detail;
+      else if (typeof flags.body === 'string' && flags.body) body.detail = flags.body;
+      if (typeof flags.agent === 'string' && flags.agent) body.agent = flags.agent;
+      if (typeof flags['session-id'] === 'string' && flags['session-id']) body.sessionId = flags['session-id'];
+      else if (envSessionId()) body.sessionId = envSessionId();
+      if (typeof flags.source === 'string' && flags.source) body.source = flags.source;
+      if (typeof flags['task-summary'] === 'string' && flags['task-summary']) body.taskSummary = flags['task-summary'];
+      if (typeof flags.target === 'string' && flags.target) body.target = flags.target;
+      if (Number.isInteger(taskIdEnv) && taskIdEnv > 0) body.taskId = taskIdEnv;
+      const r = await api('POST', '/ask', body, false, (wait ? timeoutSeconds : 0) * 1000 + 20_000);
+      if (wantJson) {
+        process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
+        return;
+      }
+      if (!wait) {
+        process.stdout.write(`已推送选择卡片 ${r.ask?.id ?? ''}（等待用户选择）\n`);
+        return;
+      }
+      if (r.status === 'answered' && r.ask?.selected) {
+        process.stdout.write(`用户已在飞书选择：${r.ask.selected.label}\n`);
+        return;
+      }
+      if (r.status === 'timeout') {
+        fail(`等待飞书选择超时（${timeoutSeconds} 秒），用户未选择（选择ID: ${r.ask?.id ?? '?'}）。`, 3);
+      }
+      if (r.status === 'cancelled') {
+        fail(`选择已取消（选择ID: ${r.ask?.id ?? '?'}）。`, 4);
+      }
+      fail(`未获得选择结果（状态：${r.status ?? '未知'}）`, 1);
+      return;
+    }
+    case 'ask-status': {
+      const id = String(positional[1] ?? '').trim();
+      if (!id) fail('用法: feishu-bridge ask-status <选择ID>');
+      const r = await api('GET', `/ask/${encodeURIComponent(id)}`);
+      if (wantJson) {
+        process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
+        return;
+      }
+      const ask = r.ask ?? {};
+      const statusLabel: Record<string, string> = {
+        pending: '⏳ 等待选择',
+        answered: '✅ 已选择',
+        expired: '⌛ 已过期',
+        cancelled: '🚫 已取消',
+      };
+      const lines = [`${statusLabel[ask.status] ?? ask.status} · ${ask.id ?? id}`, `问题：${ask.question ?? ''}`];
+      if (ask.selected?.label) lines.push(`选择：${ask.selected.label}`);
+      if (ask.messageIds?.length) lines.push(`卡片：${ask.messageIds.join(', ')}`);
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+    case 'doctor': {
+      const r = await api('GET', '/doctor');
+      if (wantJson) {
+        process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
+        return;
+      }
+      process.stdout.write(`${String(r.text ?? '')}\n`);
       return;
     }
     case 'list': {

@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import * as fs from 'node:fs';
+import * as http from 'node:http';
 import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseAntigravityLine, parseClaudeLine, parseCodexLine } from '../src/core/agentParsers.ts';
+import {
+  deliverAntigravityMessage,
+  parseAntigravityHubCmdline,
+  pickAntigravityHubsForWorkspace,
+} from '../src/core/antigravityDelivery.ts';
 import { sanitizeFeishuMarkdown } from '../src/core/cards.ts';
-import { Bridge } from '../src/core/bridge.ts';
+import { BRIDGE_VERSION, Bridge } from '../src/core/bridge.ts';
 import { MockTransport } from '../src/core/mockTransport.ts';
 import {
   claudeProjectDir,
@@ -19,12 +25,17 @@ import {
   sourceLabel,
 } from '../src/core/localSessions.ts';
 import { listWindows } from '../src/core/registry.ts';
+import { resolveSessionAlias } from '../src/core/sessionAliases.ts';
+import { loadExtraWorkspaces } from '../src/core/workspaces.ts';
 import { execOnWindow } from '../src/core/remoteExec.ts';
 import { TaskManager } from '../src/core/taskManager.ts';
 import { DEFAULT_SETTINGS, type BridgeSettings, type QuotedDeliveryRequest, type QuotedDeliveryResult, type Task } from '../src/core/types.ts';
 import { rewriteLoopbackUrls } from '../src/core/mobileLinks.ts';
+import { byteLength, chunkText, redactSecrets } from '../src/core/util.ts';
 import { normalizeVoiceCommand, resolveVoiceRuntime } from '../src/core/voice.ts';
 import { WindowAgent } from '../src/core/windowAgent.ts';
+import { DaemonHost, writeDaemonSettings } from '../src/core/daemonHost.ts';
+import { DaemonClient, readDaemonRuntime } from '../src/core/daemonClient.ts';
 import {
   buildClaudePeerFrames,
   buildClaudePeerMessageContent,
@@ -519,12 +530,13 @@ test('bridge: HTTP API + feishu-bridge CLI end-to-end', async () => {
   const jsonStatus = await runCli(['status', '--json']);
   assert.equal(JSON.parse(jsonStatus.stdout).connection.state, 'mock');
 
-  const notify = await runCli(['notify', '测试提醒', '部署已完成', '--level', 'success']);
+  const notify = await runCli(['notify', '测试提醒', '部署已完成', '--level', 'success', '--task-summary', '上线新版本']);
   assert.equal(notify.code, 0, notify.stderr);
   assert.match(notify.stdout, /已发送到飞书/);
   const notifyCard = cardText(mock.lastRecord()!.card);
   assert.match(notifyCard, /测试提醒/);
   assert.match(notifyCard, /部署已完成/);
+  assert.match(notifyCard, /\*\*任务概述\*\*：上线新版本/);
 
   const taskRes = await runCli(['task', 'from cli', '--agent', 'custom']);
   assert.equal(taskRes.code, 0, taskRes.stderr);
@@ -695,7 +707,16 @@ test('bridge: remembers Claude session per Feishu chat + workspace and resumes w
   const first = await waitTask(bridge.tasks.tasks.find((t) => t.prompt === 'first question')!.id, 'task1');
   assert.equal(first.status, 'succeeded');
   assert.ok(first.sessionId, 'session id captured from init event');
+  assert.equal(first.sessionMode, 'new');
   assert.equal(first.result, '结果：first question 完成');
+  await waitFor(
+    () =>
+      mock.records.some(
+        (r) => r.messageId === first.cardMessageId && cardText(r.card).includes('**会话**：🆕 新建会话'),
+      ),
+    3000,
+    'first task card says new session',
+  );
 
   // /session shows the remembered session id...
   await mock.injectMessage(incoming('/session'));
@@ -709,8 +730,18 @@ test('bridge: remembers Claude session per Feishu chat + workspace and resumes w
   const second = await waitTask(bridge.tasks.tasks.find((t) => t.prompt === 'second question')!.id, 'task2');
   assert.equal(second.status, 'succeeded');
   assert.equal(second.sessionId, first.sessionId);
+  assert.equal(second.sessionMode, 'resume');
+  assert.equal(second.resumedSessionId, first.sessionId);
   assert.match(second.result ?? '', /续接/);
   assert.match(second.result ?? '', new RegExp(first.sessionId!.slice(0, 16)));
+  await waitFor(
+    () =>
+      mock.records.some(
+        (r) => r.messageId === second.cardMessageId && cardText(r.card).includes('**会话**：♻️ 续接会话'),
+      ),
+    3000,
+    'second task card says resumed session',
+  );
 
   // A different Feishu chat has its own fresh session.
   await mock.injectMessage(incoming('other chat question', { chatId: 'oc_other_chat' }));
@@ -718,6 +749,7 @@ test('bridge: remembers Claude session per Feishu chat + workspace and resumes w
   const other = await waitTask(bridge.tasks.tasks.find((t) => t.prompt === 'other chat question')!.id, 'task3');
   assert.equal(other.status, 'succeeded');
   assert.ok(other.sessionId && other.sessionId !== first.sessionId);
+  assert.equal(other.sessionMode, 'new');
   assert.doesNotMatch(other.result ?? '', /续接/);
 
   // /new clears the memory for the current chat + workspace.
@@ -1394,7 +1426,19 @@ test('bridge: quoting a task card routes follow-up and controls to that task con
   assert.equal(task2.scopeId, task1.scopeId, 'follow-up keeps quoted session scope');
   assert.equal(task2.chatId, 'oc_group_a', 'follow-up is routed to the corresponding chat');
   assert.equal(task2.sessionId, task1.sessionId, 'follow-up resumes quoted task session');
+  assert.equal(task2.sessionMode, 'resume');
+  assert.equal(task2.resumedSessionId, task1.sessionId);
   assert.match(task2.result ?? '', /续接/);
+  assert.ok(
+    mock.records.some(
+      (r) =>
+        r.kind === 'send' &&
+        r.target?.receiveId === 'oc_group_a' &&
+        cardText(r.card).includes('继续补充：加上日志') &&
+        cardText(r.card).includes('**会话**：♻️ 续接会话'),
+    ),
+    'follow-up card says it resumed the quoted session',
+  );
   // Origin chat A gets a top-level follow-up card in the corresponding chat.
   assert.ok(
     mock.records.some(
@@ -1607,6 +1651,136 @@ test('bridge: terminal-cli virtual workspace selection persists by key and follo
   await bridge.dispose();
 });
 
+test('bridge: notify cards always show a task overview line and include taskSummary in the title', async () => {
+  const { bridge, mock } = await startBridge();
+  const sent = await bridge.notify({
+    title: 'Claude Code 完成 · demo',
+    body: '**来源**：VS Code',
+    taskSummary: '帮我排查登录超时问题',
+    sessionId: '8f365d4b-83bc-4745-be0d-5fc659a9492d',
+  });
+  assert.ok(sent.messageId);
+  const rec = mock.records.find((r) => r.messageId === sent.messageId)!;
+  const text = cardText(rec.card);
+  assert.match(text, /\*\*会话\*\*：`8f365d4b-83bc-4745-be0d-5fc659a9492d`\n+\*\*任务概述\*\*：帮我排查登录超时问题/);
+  assert.match(text, /\*\*任务概述\*\*：帮我排查登录超时问题/);
+  assert.match(
+    (rec.card as any).header.title.content,
+    /· 会话 8f365d4b · 帮我排查登录超时问题/,
+  );
+
+  // Fallback: notify without taskSummary still includes a task overview taken from the title.
+  const sent2 = await bridge.notify({ title: '手动提醒', body: '正文内容' });
+  const text2 = cardText(mock.records.find((r) => r.messageId === sent2.messageId)!.card);
+  assert.match(text2, /\*\*任务概述\*\*：手动提醒/);
+  assert.match(text2, /正文内容/);
+
+  // Body already carrying the overview line is not duplicated.
+  const sent3 = await bridge.notify({
+    title: '已有概述',
+    body: '**来源**：终端\n\n**任务概述**：正文里的任务\n\n结果',
+    taskSummary: '正文里的任务',
+  });
+  const text3 = cardText(mock.records.find((r) => r.messageId === sent3.messageId)!.card);
+  assert.equal((text3.match(/\*\*任务概述\*\*/g) ?? []).length, 1);
+
+  // Body already carrying the session line is not duplicated either.
+  const sent4 = await bridge.notify({
+    title: '已有会话',
+    body: '**来源**：终端\n\n**会话**：`sess-body`\n\n**任务概述**：正文里的任务\n\n结果',
+    taskSummary: '正文里的任务',
+    sessionId: 'sess-body',
+  });
+  const text4 = cardText(mock.records.find((r) => r.messageId === sent4.messageId)!.card);
+  assert.equal((text4.match(/\*\*会话\*\*/g) ?? []).length, 1);
+  await bridge.dispose();
+});
+
+test('extra workspaces: loads fixed virtual directories, skips missing/duplicate/terminal-cli entries', () => {
+  const home = tempDir('fb-extra-home-');
+  const brain = tempDir('fb-extra-brain-');
+  const bridge = tempDir('fb-extra-bridge-');
+  const dup = path.join(home, 'data', 'extra-workspaces.json');
+  fs.mkdirSync(path.dirname(dup), { recursive: true });
+  const missing = path.join(home, 'missing-dir');
+  fs.writeFileSync(
+    dup,
+    JSON.stringify([
+      { name: 'allen-agent-brain', path: brain },
+      bridge,
+      { name: 'dup-again', path: brain },
+      { name: 'terminal-cli', path: missing },
+      { name: 'gone', path: missing },
+      { name: 'bad', path: path.join(home, 'extra-workspaces.json') },
+    ]),
+    'utf8',
+  );
+  const list = loadExtraWorkspaces(home);
+  assert.equal(list.length, 2);
+  assert.deepEqual(list[0], { name: 'allen-agent-brain', path: path.resolve(brain), virtual: true });
+  assert.deepEqual(list[1], { name: path.basename(bridge), path: path.resolve(bridge), virtual: true });
+  // Missing / malformed file just yields an empty list.
+  assert.deepEqual(loadExtraWorkspaces(tempDir('fb-no-extra-')), []);
+});
+
+test('bridge: fixed extra virtual workspace is selectable, runs locally and keeps terminal-cli key separate', async () => {
+  const brainDir = tempDir('fb-extra-brain-');
+  const termDir = tempDir('fb-extra-term-');
+  const { bridge, mock, home } = await startBridge(
+    { allowGroupChats: true },
+    {
+      extraWorkspaces: [
+        { name: 'allen-agent-brain', path: brainDir, virtual: true },
+        { name: 'terminal-cli', path: termDir, virtual: true },
+      ],
+    },
+  );
+  await mock.injectMessage(incoming('/panel'));
+  const panelText = cardText(mock.lastRecord()!.card);
+  assert.match(panelText, /allen-agent-brain/);
+  const resp = await mock.injectAction({
+    operatorOpenId: 'ou_owner',
+    chatId: 'oc_chat',
+    value: { act: 'panel', kind: 'workspace', value: brainDir, scopeId: 'oc_chat' },
+  });
+  assert.equal(resp.toast?.type, 'success');
+  const prefs = JSON.parse(fs.readFileSync(path.join(home, 'data', 'chat-prefs.json'), 'utf8')) as any;
+  assert.equal(prefs.oc_chat.workspacePath, brainDir);
+  assert.equal(bridge.resolveChatWorkspace('oc_chat')?.name, 'allen-agent-brain');
+
+  await mock.injectMessage(incoming('/ws allen-agent-brain'));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'ws extra virtual');
+  await mock.injectMessage(incoming('梳理任务概述逻辑'));
+  await waitFor(
+    () => bridge.tasks.tasks.some((t) => t.prompt === '梳理任务概述逻辑' && t.status === 'succeeded'),
+    10000,
+    'extra virtual workspace task done',
+  );
+  const task = bridge.tasks.tasks.find((t) => t.prompt === '梳理任务概述逻辑')!;
+  assert.equal(task.workspace, brainDir);
+  assert.equal(task.workspaceName, 'allen-agent-brain');
+  assert.equal(task.windowId, undefined);
+  const finalCard = mock.records.filter((r) => r.messageId === task.cardMessageId).at(-1)!;
+  assert.match(cardText(finalCard.card), /\*\*任务概述\*\*：梳理任务概述逻辑/);
+  assert.match((finalCard.card as any).header.title.content, /· 会话 [^ ·]+ · 梳理任务概述逻辑/);
+  const order = (finalCard.card as any).elements[0].content as string;
+  assert.ok(order.indexOf('**会话**：') >= 0 && order.indexOf('**会话**：') < order.indexOf('**任务概述**：'));
+
+  // terminal-cli still resolves through its stable key even when an extra virtual workspace precedes it.
+  await mock.injectMessage(incoming('/ws terminal-cli'));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'ws terminal-cli');
+  assert.equal(bridge.resolveChatWorkspace('oc_chat')?.name, 'terminal-cli');
+  assert.equal(bridge.resolveChatWorkspace('oc_chat')?.path, termDir);
+  const resp2 = await mock.injectAction({
+    operatorOpenId: 'ou_owner',
+    chatId: 'oc_chat',
+    value: { act: 'panel', kind: 'workspace', value: '@terminal-cli', scopeId: 'oc_chat' },
+  });
+  assert.equal(resp2.toast?.type, 'success');
+  assert.equal(bridge.resolveChatWorkspace('oc_chat')?.name, 'terminal-cli');
+  await bridge.dispose();
+});
+
 test('bridge: quoted VS Code Claude notification is delivered into the VS Code chat UI', async () => {
   const calls: QuotedDeliveryRequest[] = [];
   const { bridge, mock, ws } = await startBridge(
@@ -1642,6 +1816,17 @@ test('bridge: quoted VS Code Claude notification is delivered into the VS Code c
       .slice(before)
       .some((r) => r.kind === 'reply' && cardText(r.card).includes('VS Code Claude 聊天界面')),
     'ack mentions the VS Code Claude chat UI (not a terminal)',
+  );
+  assert.ok(
+    mock.records
+      .slice(before)
+      .some(
+        (r) =>
+          r.kind === 'reply' &&
+          cardText(r.card).includes('♻️ 续接会话') &&
+          cardText(r.card).includes('未新建会话'),
+      ),
+    'ack says the quoted follow-up resumed the existing session',
   );
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0], {
@@ -1729,6 +1914,17 @@ test('bridge: quoted terminal Claude card is delivered into the running terminal
       .slice(before)
       .some((r) => r.kind === 'reply' && cardText(r.card).includes('正在运行的终端 Claude Code 会话')),
     'ack mentions direct terminal input',
+  );
+  assert.ok(
+    mock.records
+      .slice(before)
+      .some(
+        (r) =>
+          r.kind === 'reply' &&
+          cardText(r.card).includes('♻️ 续接会话') &&
+          cardText(r.card).includes('未新建会话'),
+      ),
+    'ack says the terminal session was resumed',
   );
   assert.equal(bridge.tasks.tasks.length, 0, 'delivered message must not create a headless task');
   await bridge.dispose();
@@ -1922,9 +2118,18 @@ test('terminal hook scripts: Claude terminal/vscode payloads, bridge-task skip, 
       encoding: 'utf8',
     });
   const projectDir = tempDir('fb-hook-');
+  const claudeTranscript = path.join(projectDir, 'claude-transcript.jsonl');
+  fs.writeFileSync(
+    claudeTranscript,
+    JSON.stringify({ type: 'user', message: { role: 'user', content: '帮我修复飞书通知' } }) + '\n' +
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '已修复' }] } }) + '\n' +
+      JSON.stringify({ type: 'user', isMeta: true, message: { role: 'user', content: 'meta' } }) + '\n' +
+      JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'irrelevant' }] } }) + '\n',
+    'utf8',
+  );
 
   const claudeTerminal = JSON.parse(
-    run(claudeHook, [], JSON.stringify({ cwd: projectDir, session_id: 'sess-term', transcript_path: '' }), {
+    run(claudeHook, [], JSON.stringify({ cwd: projectDir, session_id: 'sess-term', transcript_path: claudeTranscript }), {
       CLAUDE_CODE_ENTRYPOINT: 'cli',
     }),
   );
@@ -1932,7 +2137,11 @@ test('terminal hook scripts: Claude terminal/vscode payloads, bridge-task skip, 
   assert.equal(claudeTerminal.agent, 'claude');
   assert.equal(claudeTerminal.sessionId, 'sess-term');
   assert.equal(claudeTerminal.workspace, projectDir);
+  assert.equal(claudeTerminal.taskSummary, '帮我修复飞书通知');
+  assert.match(claudeTerminal.body, /\*\*会话\*\*：`sess-term`\n+\*\*任务概述\*\*：帮我修复飞书通知/);
+  assert.match(claudeTerminal.body, /\*\*任务概述\*\*：帮我修复飞书通知/);
   assert.match(claudeTerminal.title, /终端/);
+  assert.match(claudeTerminal.title, /会话 sess-ter/);
 
   const claudeVscode = JSON.parse(
     run(claudeHook, [], JSON.stringify({ cwd: projectDir, session_id: 'sess-vs', transcript_path: '' }), {
@@ -1941,6 +2150,7 @@ test('terminal hook scripts: Claude terminal/vscode payloads, bridge-task skip, 
   );
   assert.equal(claudeVscode.source, 'vscode');
   assert.equal(claudeVscode.sessionId, 'sess-vs');
+  assert.equal(claudeVscode.taskSummary, '（未读取到任务内容）');
 
   const skipped = run(claudeHook, [], JSON.stringify({ cwd: projectDir, session_id: 'sess-task' }), {
     CLAUDE_CODE_ENTRYPOINT: 'cli',
@@ -1951,7 +2161,15 @@ test('terminal hook scripts: Claude terminal/vscode payloads, bridge-task skip, 
   const codex = JSON.parse(
     run(
       codexHook,
-      [JSON.stringify({ type: 'agent-turn-complete', 'thread-id': 'tid-term', cwd: projectDir, 'last-assistant-message': 'done' })],
+      [
+        JSON.stringify({
+          type: 'agent-turn-complete',
+          'thread-id': 'tid-term',
+          cwd: projectDir,
+          'last-assistant-message': 'done',
+          'input-messages': ['上一轮', '检查部署脚本'],
+        }),
+      ],
       undefined,
       {},
     ),
@@ -1960,7 +2178,11 @@ test('terminal hook scripts: Claude terminal/vscode payloads, bridge-task skip, 
   assert.equal(codex.agent, 'codex');
   assert.equal(codex.sessionId, 'tid-term');
   assert.equal(codex.workspace, projectDir);
+  assert.equal(codex.taskSummary, '检查部署脚本');
+  assert.match(codex.body, /\*\*会话\*\*：`tid-term`\n+\*\*任务概述\*\*：检查部署脚本/);
+  assert.match(codex.body, /\*\*任务概述\*\*：检查部署脚本/);
   assert.match(codex.title, /Codex 完成/);
+  assert.match(codex.title, /会话 tid-term/);
 });
 
 test('sanitizeFeishuMarkdown: flexible table formats (one-dash separator, no-header grid, blockquote, truncated rows)', () => {
@@ -1989,6 +2211,41 @@ test('mobileLinks: rewrite loopback URLs using LAN host + port map, preserving m
     '打开 **http://192.168.1.5:13978/** 或 http://192.168.1.5:18080/a?b=1#c，以及 http://127.0.0.1:9999/keep 和 https://192.168.1.5:18787/x',
   );
   assert.equal(rewriteLoopbackUrls('http://127.0.0.1:3978/x', null), 'http://127.0.0.1:3978/x');
+});
+
+test('mobileLinks: rewrites local file media links to the LAN file gateway with encoding and root checks', () => {
+  const cfg = {
+    host: '192.168.1.5',
+    ports: { '3978': 13978 },
+    files: {
+      enabled: true,
+      externalPort: 18793,
+      prefix: '/_files/',
+      roots: ['/srv/media/videos'],
+    },
+  };
+  const input = [
+    '- 成片：[film.mp4](file:///srv/media/videos/studio/项目 a/film.mp4)',
+    '- 页面：http://127.0.0.1:3978/job?project=abc',
+    '- 图：![shot](/srv/media/videos/studio/shots-4.jpg)',
+    '- 源码：[x](file:///srv/media/other/secret.mjs)',
+    '- 编码链接：[space](file:///srv/media/videos/with%20space/video.mp4)',
+  ].join('\n');
+  const out = rewriteLoopbackUrls(input, cfg as any);
+  assert.match(
+    out,
+    /\[film\.mp4\]\(http:\/\/192\.168\.1\.5:18793\/_files\/studio\/%E9%A1%B9%E7%9B%AE%20a\/film\.mp4\)/,
+  );
+  assert.match(out, /http:\/\/192\.168\.1\.5:13978\/job\?project=abc/);
+  assert.match(out, /!\[shot\]\(http:\/\/192\.168\.1\.5:18793\/_files\/studio\/shots-4\.jpg\)/);
+  assert.ok(out.includes('[x](file:///srv/media/other/secret.mjs)'), 'paths outside allowed roots stay untouched');
+  assert.match(
+    out,
+    /\[space\]\(http:\/\/192\.168\.1\.5:18793\/_files\/with%20space\/video\.mp4\)/,
+  );
+  // Disabled files config leaves file URLs unchanged (loopback links still rewrite).
+  const disabled = rewriteLoopbackUrls(input, { ...cfg, files: { ...cfg.files, enabled: false } } as any);
+  assert.ok(disabled.includes('file:///srv/media/videos/studio/项目 a/film.mp4'));
 });
 
 test('bridge: mobile-lan.json rewrites loopback links in task cards and notify cards', async () => {
@@ -2118,7 +2375,7 @@ test('bridge: a message sent while the chat task is running becomes a side quest
   await bridge.dispose();
 });
 
-test('bridge: long-running tasks send a fresh completion alert (card patch itself is silent)', async () => {
+test('bridge: task completion patches the card only and never sends a duplicate top-level alert', async () => {
   const wsBeta = tempDir('fb-finish-');
   const { bridge, mock, settings } = await startBridge(
     { allowGroupChats: true, notifyFinishMinSeconds: 0 },
@@ -2135,17 +2392,25 @@ test('bridge: long-running tasks send a fresh completion alert (card patch itsel
     () =>
       mock.records
         .slice(before)
-        .some(
-          (r) =>
-            r.kind === 'send' &&
-            r.target?.receiveId === 'oc_finish_alert' &&
-            cardText(r.card).includes(`任务 #${t1.id} 任务完成`),
-        ),
+        .some((r) => r.kind === 'patch' && r.messageId === bridge.tasks.getTask(t1.id)?.cardMessageId),
     5000,
-    'completion alert sent as a new top-level message',
+    'task card patched to final result',
   );
+  await new Promise((r) => setTimeout(r, 250));
+  assert.ok(
+    !mock.records
+      .slice(before)
+      .some(
+        (r) =>
+          r.kind === 'send' &&
+          r.target?.receiveId === 'oc_finish_alert' &&
+          cardText(r.card).includes(`任务 #${t1.id} 任务完成`),
+      ),
+    'completion must not send a duplicate top-level alert when the card is already in the chat',
+  );
+  const task1 = bridge.tasks.getTask(t1.id)!;
+  assert.ok(task1.cardChatIds?.includes('oc_finish_alert'), 'card target chat recorded');
 
-  // With a positive threshold, instant tasks only patch their card and do not add a second message.
   settings.notifyFinishMinSeconds = 10;
   before = mock.records.length;
   const t2 = bridge.dispatchLocalTask('short task stays quiet', { workspace: wsBeta, source: 'vscode' });
@@ -2623,10 +2888,229 @@ test('task manager: antigravity agent runs headless via agy stream-json and resu
     assert.ok(idx >= 0);
     assert.equal(args2[idx + 1], 'conv-prev-1');
     assert.ok(!args2.includes('\n'));
+    assert.ok(!args2.includes('--app_data_dir=antigravity'), 'terminal CLI keeps the default antigravity-cli profile');
+
+    const resumedVscode = manager.enqueue({
+      prompt: '继续 vscode',
+      source: 'cli',
+      agent: 'antigravity',
+      resumeSessionId: 'conv-vscode-1',
+      sessionSource: 'vscode',
+    });
+    await waitFor(() => events.some((e) => e.kind === 'finished' && e.task.id === resumedVscode.id), 8000, 'agy vscode resumed');
+    const done3 = manager.getTask(resumedVscode.id)!;
+    assert.equal(done3.status, 'succeeded', done3.error);
+    const args3 = JSON.parse(fs.readFileSync(record, 'utf8').trim().split('\n').at(-1)!);
+    assert.ok(args3.includes('--app_data_dir=antigravity'));
+    const idx3 = args3.indexOf('--conversation');
+    assert.ok(idx3 >= 0);
+    assert.equal(args3[idx3 + 1], 'conv-vscode-1');
     await manager.dispose();
   } finally {
     process.env.PATH = oldPath;
   }
+});
+
+test('antigravity delivery: finds the VS Code hub for a workspace and sends with the previous turn config', async () => {
+  assert.deepEqual(
+    parseAntigravityHubCmdline('/home/u/.gemini/bin/agy --hub --hub-port=38827 --app_data_dir=antigravity --add-dir=/a --add-dir /b'),
+    ['/a', '/b'],
+  );
+  assert.equal(parseAntigravityHubCmdline('/home/u/.gemini/bin/agy --app_data_dir=antigravity-cli --add-dir=/a'), undefined);
+  assert.equal(parseAntigravityHubCmdline('/home/u/.gemini/bin/agy --app_data_dir=antigravity --add-dir=/a'), undefined);
+
+  const daemonDir = tempDir('fb-agy-daemon-');
+  const ws = tempDir('fb-agy-ws-');
+  const other = tempDir('fb-agy-other-');
+  const calls: Array<{ path: string; body: any; csrf?: string }> = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    calls.push({ path: String(req.url ?? ''), body, csrf: req.headers['x-codeium-csrf-token'] as string | undefined });
+    const send = (status: number, payload: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    };
+    if (req.url?.endsWith('/GetConversationMetadata')) return send(200, { numSteps: 45, trajectoryId: 'traj-1' });
+    if (req.url?.endsWith('/GetCascadeTrajectorySteps')) {
+      const start = Number(body.stepOffset);
+      const steps: any[] = [];
+      for (let i = start; i < 45; i += 1) steps.push({ type: 'CORTEX_STEP_TYPE_VIEW_FILE', status: 'CORTEX_STEP_STATUS_DONE' });
+      const user = steps[7];
+      user.type = 'CORTEX_STEP_TYPE_USER_INPUT';
+      user.userInput = {
+        items: [{ text: '上一轮' }],
+        userConfig: {
+          plannerConfig: {
+            planModel: 'MODEL_PLACEHOLDER_M556',
+            planExecuteConfig: { executionModel: 'MODEL_PLACEHOLDER_M532' },
+          },
+        },
+        userAgentSpec: { builtinAgent: { defaultAgent: { isGoogle: false, isInteractive: true, surface: 'AGENT_SURFACE_HUB', planExecute: true } } },
+      };
+      const planner = steps[steps.length - 1];
+      planner.type = 'CORTEX_STEP_TYPE_PLANNER_RESPONSE';
+      planner.metadata = { generatorModel: 'MODEL_PLACEHOLDER_M556', modelUsage: { model: 'MODEL_PLACEHOLDER_M556' } };
+      return send(200, { steps });
+    }
+    if (req.url?.endsWith('/SendUserCascadeMessage')) return send(200, {});
+    return send(404, { code: 'not_found', message: 'unexpected method' });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const port = (server.address() as net.AddressInfo).port;
+  fs.writeFileSync(
+    path.join(daemonDir, 'hub_38827.json'),
+    JSON.stringify({ pid: 4242, httpPort: port, csrfToken: 'csrf-test', subclientType: 'hub' }),
+  );
+  fs.writeFileSync(
+    path.join(daemonDir, 'hub_41457.json'),
+    JSON.stringify({ pid: 4243, httpPort: port + 1, csrfToken: 'csrf-other', subclientType: 'hub' }),
+  );
+  const readCmdline = (pid: number) => {
+    if (pid === 4242) return `/home/u/.gemini/bin/agy --hub --hub-port=${port} --app_data_dir=antigravity --add-dir=${ws}`;
+    if (pid === 4243) return `/home/u/.gemini/bin/agy --hub --hub-port=${port + 1} --app_data_dir=antigravity --add-dir=${other}`;
+    return undefined;
+  };
+  const hubs = pickAntigravityHubsForWorkspace(
+    [
+      { pid: 1, port: 1, csrfToken: 'a', addDirs: [other], file: 'a' },
+      { pid: 2, port: 2, csrfToken: 'b', addDirs: [ws], file: 'b' },
+    ],
+    ws,
+  );
+  assert.deepEqual(hubs.map((h) => h.pid), [2]);
+
+  const result = await deliverAntigravityMessage(ws, 'conv-123', '继续处理', { daemonDir, readCmdline });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(calls.length, 3);
+  assert.ok(calls[0].path.endsWith('/GetConversationMetadata'));
+  assert.deepEqual(calls[0].body, { conversationId: 'conv-123' });
+  assert.ok(calls[1].path.endsWith('/GetCascadeTrajectorySteps'));
+  assert.equal(calls[1].body.stepOffset, 5);
+  assert.equal(calls[1].body.cascadeId, 'conv-123');
+  assert.equal(calls[1].body.trajectoryVerbosity, 'CLIENT_TRAJECTORY_VERBOSITY_FULL');
+  assert.ok(calls[2].path.endsWith('/SendUserCascadeMessage'));
+  assert.equal(calls[2].body.cascadeId, 'conv-123');
+  assert.deepEqual(calls[2].body.items, [{ text: '继续处理' }]);
+  assert.equal(calls[2].body.cascadeConfig.plannerConfig.planModel, 'MODEL_PLACEHOLDER_M556');
+  assert.equal(calls[2].body.cascadeConfig.plannerConfig.planExecuteConfig.executionModel, 'MODEL_PLACEHOLDER_M532');
+  assert.equal(calls[2].body.customAgentSpec.builtinAgent.defaultAgent.planExecute, true);
+  assert.match(calls[2].body.clientMessageId, /^feishu-bridge-/);
+  assert.ok(calls.every((c) => c.csrf === 'csrf-test'), 'every RPC carries the hub CSRF token');
+
+  const missing = await deliverAntigravityMessage(ws, 'conv-123', 'hi', { daemonDir, readCmdline: () => undefined });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error ?? '', /Antigravity 服务/);
+});
+
+test('bridge: quoted VS Code Antigravity notification is delivered into the VS Code chat UI', async () => {
+  const calls: QuotedDeliveryRequest[] = [];
+  const { bridge, mock, ws } = await startBridge(
+    {},
+    {
+      deliverClaudeChat: async (request) => {
+        calls.push(request);
+        return { ok: true, mode: 'panel-input' };
+      },
+    },
+  );
+  const sent = await bridge.notify({
+    title: 'Antigravity 完成 · demo',
+    body: 'ok',
+    workspace: ws,
+    sessionId: 'agy-sess-123',
+    agent: 'antigravity',
+    source: 'vscode',
+  });
+  assert.ok(sent.messageId);
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('继续修改'), quotedMessageId: sent.messageId });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('已投递到 VS Code Antigravity 聊天')),
+    5000,
+    'Antigravity delivery ack',
+  );
+  assert.ok(
+    mock.records
+      .slice(before)
+      .some((r) => r.kind === 'reply' && cardText(r.card).includes('VS Code Antigravity 聊天界面')),
+    'ack mentions the VS Code Antigravity chat UI',
+  );
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], {
+    workspace: ws,
+    sessionId: 'agy-sess-123',
+    prompt: '继续修改',
+    agent: 'antigravity',
+    source: 'vscode',
+  });
+  assert.equal(bridge.tasks.tasks.length, 0, 'delivered message must not create a headless task');
+  await bridge.dispose();
+});
+
+test('bridge: VS Code Antigravity delivery failure falls back to headless agy with the VS Code profile', async () => {
+  const binDir = tempDir('fb-agy-bin-');
+  const record = path.join(binDir, 'args.jsonl');
+  const agy = path.join(binDir, 'agy');
+  fs.writeFileSync(
+    agy,
+    `#!${process.execPath}\n` +
+      `const fs = require('fs');\n` +
+      `fs.appendFileSync(${JSON.stringify(record)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n` +
+      `const idx = process.argv.indexOf('--conversation');\n` +
+      `const cid = idx >= 0 ? process.argv[idx + 1] : 'conv-new';\n` +
+      `process.stdout.write(JSON.stringify({ event: 'init', conversation_id: cid }) + '\\n');\n` +
+      `process.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id: cid, status: 'SUCCESS', response: '已完成\\n' } }) + '\\n');\n`,
+    { mode: 0o755 },
+  );
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${oldPath ?? ''}`;
+  cleanups.push(() => {
+    process.env.PATH = oldPath;
+  });
+  const { bridge, mock, ws } = await startBridge(
+    {},
+    { deliverClaudeChat: async () => ({ ok: false, error: '找不到 Antigravity 服务' }) },
+  );
+  const sent = await bridge.notify({
+    title: 'Antigravity 完成 · demo',
+    body: 'ok',
+    workspace: ws,
+    sessionId: 'agy-sess-fail',
+    agent: 'antigravity',
+    source: 'vscode',
+  });
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('继续排查'), quotedMessageId: sent.messageId });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('VS Code 聊天投递失败，改走后台任务')),
+    5000,
+    'Antigravity delivery failure note',
+  );
+  await waitFor(
+    () => bridge.tasks.tasks.some((t) => t.prompt === '继续排查' && t.status === 'succeeded'),
+    10000,
+    'Antigravity fallback done',
+  );
+  const task = bridge.tasks.tasks.find((t) => t.prompt === '继续排查')!;
+  assert.equal(task.agent, 'antigravity');
+  assert.equal(task.sessionSource, 'vscode');
+  assert.equal(task.resumeSessionId, 'agy-sess-fail');
+  const args = JSON.parse(fs.readFileSync(record, 'utf8').trim().split('\n')[0]);
+  assert.ok(args.includes('--app_data_dir=antigravity'));
+  const idx = args.indexOf('--conversation');
+  assert.ok(idx >= 0);
+  assert.equal(args[idx + 1], 'agy-sess-fail');
+  assert.ok(mock.records.slice(before).some((r) => r.kind === 'reply' && cardText(r.card).includes('VS Code Antigravity 聊天')));
+  await bridge.dispose();
 });
 
 test('bridge: vscode notifications skip terminal-cli-bound groups even when paths collide', async () => {
@@ -2691,7 +3175,19 @@ test('notify hooks: codex and antigravity Stop scripts send workspace/session to
   delete envBase.FEISHU_HOOK_DRY_RUN;
   delete envBase.FEISHU_BRIDGE_TASK_ID;
 
-  // Codex Stop payload
+  // Codex Stop payload (task overview read from the transcript's last real user message)
+  const codexTranscript = path.join(binDir, 'codex-transcript.jsonl');
+  fs.writeFileSync(
+    codexTranscript,
+    JSON.stringify({
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions\n...' }] },
+    }) + '\n' +
+      JSON.stringify({
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '检查回归测试' }] },
+      }) + '\n',
+  );
   const codexRun = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
     const child = execFile(
       'python3',
@@ -2703,6 +3199,7 @@ test('notify hooks: codex and antigravity Stop scripts send workspace/session to
       hook_event_name: 'Stop',
       cwd: '/workspace/demo-app',
       session_id: 'codex-thread-1',
+      transcript_path: codexTranscript,
       last_assistant_message: 'Codex 本轮结论',
     }));
   });
@@ -2721,6 +3218,7 @@ test('notify hooks: codex and antigravity Stop scripts send workspace/session to
       hook_event_name: 'Stop',
       cwd: '/workspace/demo-app',
       session_id: 'codex-thread-1',
+      transcript_path: codexTranscript,
       last_assistant_message: 'Codex 本轮结论',
     }));
   });
@@ -2764,6 +3262,10 @@ test('notify hooks: codex and antigravity Stop scripts send workspace/session to
   assert.equal(codexArgs[codexArgs.indexOf('--agent') + 1], 'codex');
   assert.equal(codexArgs[codexArgs.indexOf('--source') + 1], 'terminal');
   assert.equal(codexArgs[codexArgs.indexOf('--workspace') + 1], '/workspace/demo-app');
+  assert.equal(codexArgs[codexArgs.indexOf('--task-summary') + 1], '检查回归测试');
+  assert.match(codexArgs[2], /\*\*会话\*\*：`codex-thread-1`\n+\*\*任务概述\*\*：检查回归测试/);
+  assert.match(codexArgs[2], /\*\*任务概述\*\*：检查回归测试/);
+  assert.match(codexArgs[1], /会话 codex-th/);
   assert.match(codexArgs[2], /Codex 本轮结论/);
 
   const agyArgs = lines[1];
@@ -2771,6 +3273,10 @@ test('notify hooks: codex and antigravity Stop scripts send workspace/session to
   assert.equal(agyArgs[agyArgs.indexOf('--agent') + 1], 'antigravity');
   assert.equal(agyArgs[agyArgs.indexOf('--session-id') + 1], 'agy-conv-1');
   assert.equal(agyArgs[agyArgs.indexOf('--workspace') + 1], '/workspace/sample-studio');
+  assert.equal(agyArgs[agyArgs.indexOf('--task-summary') + 1], 'hi');
+  assert.match(agyArgs[2], /\*\*会话\*\*：`agy-conv-1`\n+\*\*任务概述\*\*：hi/);
+  assert.match(agyArgs[2], /\*\*任务概述\*\*：hi/);
+  assert.match(agyArgs[1], /会话 agy-conv/);
   assert.match(agyArgs[2], /Antigravity 本轮结论/);
 });
 
@@ -2830,15 +3336,16 @@ test('notify hooks: antigravity VS Code hub sessions use source=vscode and stand
   assert.equal(vs.code, 0, vs.stderr);
   const vsPayload = JSON.parse(vs.stdout.trim());
   assert.equal(vsPayload.source, 'vscode');
-  assert.equal(vsPayload.title, 'Antigravity 完成 · sample-studio');
+  assert.equal(vsPayload.title, 'Antigravity 完成 · sample-studio · 会话 conv-x');
   assert.match(vsPayload.body, /\*\*来源\*\*：VS Code/);
+  assert.match(vsPayload.body, /\*\*会话\*\*：`conv-x`\n+\*\*任务概述\*\*/);
   assert.equal(vsPayload.agent, 'antigravity');
 
   const cli = await run(cliTranscript);
   assert.equal(cli.code, 0, cli.stderr);
   const cliPayload = JSON.parse(cli.stdout.trim());
   assert.equal(cliPayload.source, 'terminal');
-  assert.equal(cliPayload.title, 'Antigravity 完成（终端） · sample-studio');
+  assert.equal(cliPayload.title, 'Antigravity 完成（终端） · sample-studio · 会话 conv-x');
   assert.match(cliPayload.body, /终端 · Antigravity CLI/);
 });
 
@@ -2892,12 +3399,16 @@ test('notify hooks installer: wires Claude/Codex/Antigravity Stop hooks idempote
   fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
   fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
   fs.writeFileSync(path.join(home, '.claude', 'hooks', 'feishu-stop-notify.py'), '#!/usr/bin/env python3\n');
+  fs.writeFileSync(path.join(home, '.claude', 'hooks', 'feishu-ask-hook.py'), '#!/usr/bin/env python3\n');
   const claudeCfg = path.join(home, '.claude', 'settings.json');
   const codexCfg = path.join(home, '.codex', 'hooks.json');
   const agyCfg = path.join(home, '.gemini', 'config', 'hooks.json');
   fs.writeFileSync(claudeCfg, JSON.stringify({
     model: 'x',
-    hooks: { Stop: [{ hooks: [{ type: 'command', command: '/usr/local/bin/brain quota-guard --agent claude' }] }] },
+    hooks: {
+      Stop: [{ hooks: [{ type: 'command', command: '/usr/local/bin/brain quota-guard --agent claude' }] }],
+      PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: 'orca-pretool' }] }],
+    },
   }, null, 2));
   fs.writeFileSync(codexCfg, JSON.stringify({
     hooks: { Stop: [{ hooks: [{ type: 'command', command: 'orca-stop' }] }], UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'orca-prompt' }] }] },
@@ -2910,6 +3421,7 @@ test('notify hooks installer: wires Claude/Codex/Antigravity Stop hooks idempote
   const first = execFileSync('python3', [installer, '--home', home], { encoding: 'utf8' });
   const res1 = JSON.parse(first.trim());
   assert.equal(res1.claude, 'installed');
+  assert.equal(res1.claudeAskHook, 'installed');
   assert.equal(res1.codex, 'installed');
   assert.equal(res1.antigravity, 'installed');
 
@@ -2918,6 +3430,12 @@ test('notify hooks installer: wires Claude/Codex/Antigravity Stop hooks idempote
   assert.ok(claudeCmds.some((c: string) => c.includes('quota-guard --agent claude')));
   assert.ok(claudeCmds.some((c: string) => c.includes('feishu-stop-notify.py')));
   assert.equal(dc.model, 'x');
+  const preToolEntries = dc.hooks.PreToolUse;
+  assert.ok(preToolEntries.some((e: any) => e.matcher === '*' && e.hooks.some((h: any) => h.command === 'orca-pretool')));
+  const askHookEntry = preToolEntries.find(
+    (e: any) => e.matcher === 'AskUserQuestion' && e.hooks.some((h: any) => String(h.command).includes('feishu-ask-hook.py')),
+  );
+  assert.ok(askHookEntry, 'AskUserQuestion PreToolUse hook wired');
 
   const dx = JSON.parse(fs.readFileSync(codexCfg, 'utf8'));
   const codexCmds = dx.hooks.Stop.flatMap((e: any) => e.hooks.map((h: any) => h.command));
@@ -2935,8 +3453,1027 @@ test('notify hooks installer: wires Claude/Codex/Antigravity Stop hooks idempote
   const second = execFileSync('python3', [installer, '--home', home], { encoding: 'utf8' });
   const res2 = JSON.parse(second.trim());
   assert.equal(res2.claude, 'present');
+  assert.equal(res2.claudeAskHook, 'present');
   assert.equal(res2.codex, 'present');
   assert.equal(res2.antigravity, 'present');
   const dc2 = JSON.parse(fs.readFileSync(claudeCfg, 'utf8'));
   assert.equal(dc2.hooks.Stop.flatMap((e: any) => e.hooks).filter((h: any) => String(h.command).includes('feishu-stop-notify')).length, 1);
+  assert.equal(
+    dc2.hooks.PreToolUse.flatMap((e: any) => e.hooks).filter((h: any) => String(h.command).includes('feishu-ask-hook')).length,
+    1,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// v0.22.0: full logs, duplicate suppression, diagnostics, redaction
+
+test('util: chunkText keeps every character within UTF-8 byte budgets; redactSecrets masks keys', () => {
+  const text = ['第一行中文内容', 'second line with ascii', 'x'.repeat(9000), '最后一行\n'].join('\n');
+  for (const budget of [256, 1000, 4096]) {
+    const chunks = chunkText(text, budget);
+    assert.equal(chunks.join(''), text, 'chunks must reassemble the original text');
+    for (const chunk of chunks) assert.ok(byteLength(chunk) <= budget, `chunk exceeds ${budget} bytes`);
+  }
+  assert.deepEqual(chunkText('', 100), []);
+  assert.deepEqual(chunkText('short', 100), ['short']);
+
+  const red = redactSecrets(
+    'Bearer abcdefghijklmnopqrstuvwxyz0123456789\n' +
+      'key sk-1234567890abcdefghijklmnop\n' +
+      'gh ghp_abcdefghijklmnopqrstuvwxyz0123456789\n' +
+      'app_secret: 0123456789abcdef0123456789abcdef\n' +
+      'normal text stays',
+  );
+  assert.ok(!red.includes('abcdefghijklmnopqrstuvwxyz0123456789'));
+  assert.ok(!red.includes('sk-1234567890abcdefghijklmnop'));
+  assert.ok(!red.includes('ghp_abcdefghijklmnopqrstuvwxyz0123456789'));
+  assert.ok(!red.includes('0123456789abcdef0123456789abcdef'));
+  assert.match(red, /normal text stays/);
+});
+
+test('bridge: repeated notify with the same turnKey patches the existing card instead of sending duplicates', async () => {
+  const { bridge, mock, ws } = await startBridge();
+  const base = {
+    title: 'Antigravity 完成（终端） · demo',
+    level: 'success' as const,
+    workspace: ws,
+    sessionId: 'conv-1',
+    agent: 'antigravity',
+    source: 'terminal',
+    taskSummary: 'long task',
+    turnKey: 'antigravity|conv-1|433:2026-12-25T13:22:36Z',
+  };
+  const first = await bridge.notify({ ...base, body: '第一段中间结果' });
+  assert.equal(first.ok, true);
+  assert.equal(first.updated, undefined);
+  const sendsAfterFirst = mock.records.filter((r) => r.kind === 'send').length;
+  assert.equal(sendsAfterFirst, 1);
+
+  const second = await bridge.notify({ ...base, body: '最终结果（已更新）' });
+  assert.equal(second.ok, true);
+  assert.equal(second.updated, true);
+  const sendsAfterSecond = mock.records.filter((r) => r.kind === 'send').length;
+  assert.equal(sendsAfterSecond, 1, 'same turnKey must not create a second message');
+  const patches = mock.records.filter((r) => r.kind === 'patch');
+  assert.ok(patches.length >= 1);
+  assert.equal(patches[patches.length - 1].messageId, first.messageId);
+  assert.match(cardText(patches[patches.length - 1].card), /最终结果（已更新）/);
+
+  const third = await bridge.notify({ ...base, turnKey: 'antigravity|conv-1|next-turn', body: '新的一轮' });
+  assert.equal(third.ok, true);
+  assert.equal(mock.records.filter((r) => r.kind === 'send').length, 2, 'a new turn sends a new card');
+  await bridge.dispose();
+});
+
+test('bridge: /log and GET log return full logs (chunked cards or file attachment)', async () => {
+  const { bridge, mock, ws } = await startBridge();
+  const task = bridge.dispatchLocalTask('log full test', { workspace: ws, source: 'vscode' });
+  await waitFor(() => bridge.tasks.getTask(task.id)?.status === 'succeeded', 10000, 'task finished');
+  const fresh = bridge.tasks.getTask(task.id)!;
+
+  // 20KB log: delivered fully across cards, no truncation note.
+  const smallLog = Array.from({ length: 400 }, (_, i) => `line-${i}-${'内容'.repeat(8)}`).join('\n');
+  fs.writeFileSync(fresh.logFile, smallLog, 'utf8');
+  assert.ok(byteLength(smallLog) > 8000 && byteLength(smallLog) <= 32000);
+  let before = mock.records.length;
+  await mock.injectMessage(incoming(`/log ${task.id}`));
+  const logCards = mock.records
+    .slice(before)
+    .filter((r) => r.kind === 'reply' || r.kind === 'send')
+    .map((r) => cardText(r.card));
+  assert.ok(logCards.length >= 2, `expected chunked log cards, got ${logCards.length}`);
+  assert.ok(logCards.some((t) => t.includes('第 1/')), 'first chunk labeled');
+  const combined = logCards.join('\n');
+  assert.match(combined, /line-0-/);
+  assert.match(combined, /line-399-/);
+  assert.ok(!combined.includes('已截断'));
+
+  // 40KB log: full log uploaded as a file attachment, card shows a preview.
+  const bigLog = `${'日志内容'.repeat(5000)}\nEND-MARKER-${'z'.repeat(2000)}`;
+  fs.writeFileSync(fresh.logFile, bigLog, 'utf8');
+  before = mock.records.length;
+  await mock.injectMessage(incoming(`/log ${task.id}`));
+  const fileRecords = mock.records.slice(before).filter((r) => r.kind === 'file');
+  assert.equal(fileRecords.length, 1);
+  assert.equal(fileRecords[0].fileName, `task-${task.id}.log`);
+  assert.equal(fileRecords[0].fileSize, byteLength(bigLog));
+  const preview = mock.records.slice(before).find((r) => r.kind === 'reply');
+  assert.ok(preview);
+  assert.match(cardText(preview!.card), /完整日志/);
+
+  const apiLog = await bridge.handleApiRequest('GET', `/tasks/${task.id}/log`, undefined);
+  assert.equal(apiLog.body, bigLog);
+  await bridge.dispose();
+});
+
+test('bridge: /doctor reports diagnostics; API rejects non-loopback Host headers', async () => {
+  const { bridge, mock, home } = await startBridge();
+  await mock.injectMessage(incoming('/doctor'));
+  const text = cardText(mock.lastRecord()!.card);
+  assert.match(text, /飞书桥自检|版本/);
+  assert.match(text, /工作区/);
+  assert.match(text, /Agent CLI/);
+
+  const runtime = JSON.parse(fs.readFileSync(path.join(home, 'runtime.json'), 'utf8')) as {
+    port: number;
+    token: string;
+  };
+  const status = await new Promise<number>((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: runtime.port,
+        path: '/status',
+        method: 'GET',
+        headers: { Host: 'evil.example', Authorization: `Bearer ${runtime.token}` },
+      },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(status, 403);
+  const doctor = await bridge.handleApiRequest('GET', '/doctor', undefined);
+  assert.equal((doctor.body as any).ok, true);
+  assert.match((doctor.body as any).text, /版本/);
+  await bridge.dispose();
+});
+
+test('task manager: full long result is stored untruncated and getLog defaults to the full log', async () => {
+  const dir = tempDir('fb-tm-long-');
+  const script = path.join(dir, 'big-result.mjs');
+  fs.writeFileSync(
+    script,
+    "const big = 'R'.repeat(25000);\nconsole.log(JSON.stringify({ type: 'result', result: big, is_error: false, session_id: 'sess-big' }));\n",
+    'utf8',
+  );
+  const { manager, events } = createManager(dir, {
+    agent: 'custom',
+    customCommand: process.execPath,
+    customArgs: [script, '{prompt}'],
+  });
+  const task = manager.enqueue({ prompt: 'big output', source: 'cli' });
+  await waitFor(() => events.some((e) => e.kind === 'finished'), 8000, 'big task finished');
+  const done = manager.getTask(task.id)!;
+  assert.equal(done.status, 'succeeded');
+  assert.equal(done.result?.length, 25000, 'result must not be truncated at 20000 chars');
+  const hugeLog = 'L'.repeat(30000);
+  fs.writeFileSync(done.logFile, hugeLog, 'utf8');
+  assert.equal(manager.getLog(done).length, 30000);
+  assert.ok(manager.getLog(done, 5000).length <= 5000);
+  await manager.dispose();
+});
+
+test('notify hooks: Claude Stop hook keeps full reply, passes turn-key, and dedups identical repeats', async () => {
+  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'feishu-stop-notify.py');
+  const binDir = tempDir('fb-claude-hook-');
+  const calls = path.join(binDir, 'calls.jsonl');
+  const fakeCli = path.join(binDir, 'feishu-bridge');
+  fs.writeFileSync(
+    fakeCli,
+    `#!${process.execPath}\nrequire('fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n`,
+    { mode: 0o755 },
+  );
+  const transcript = path.join(binDir, 'claude.jsonl');
+  const longReply = `长回复开头-${'A'.repeat(3000)}-长回复结尾`;
+  fs.writeFileSync(
+    transcript,
+    [
+      JSON.stringify({ type: 'user', uuid: 'turn-uuid-1', message: { content: '完整任务' } }),
+      JSON.stringify({ type: 'assistant', uuid: 'a1', message: { content: [{ type: 'text', text: longReply }] } }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const env = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH ?? ''}`,
+    FEISHU_NOTIFY_DEDUP_FILE: path.join(binDir, 'dedup.json'),
+  };
+  delete env.FEISHU_HOOK_DRY_RUN;
+  delete env.FEISHU_BRIDGE_TASK_ID;
+  const run = () =>
+    new Promise<void>((resolve, reject) => {
+      const child = execFile('python3', [script], { env }, (error) => (error ? reject(error) : resolve()));
+      child.stdin?.end(
+        JSON.stringify({
+          session_id: 'claude-session-1',
+          cwd: '/workspace/demo',
+          transcript_path: transcript,
+        }),
+      );
+    });
+  await run();
+  await run();
+  const lines = fs.readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
+  assert.equal(lines.length, 1, 'identical Stop hook repeats are deduplicated');
+  const args = lines[0];
+  const body = args[2];
+  assert.ok(byteLength(body) > 3000, 'long reply is not cut at 2600 chars');
+  assert.match(body, /长回复结尾/);
+  assert.equal(args[args.indexOf('--turn-key') + 1], 'claude|claude-session-1|turn-uuid-1');
+});
+
+test('notify hooks: Antigravity same turn sends updated content to the bridge with the same turn-key', async () => {
+  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'feishu-agent-notify.py');
+  const binDir = tempDir('fb-agy-hook-');
+  const calls = path.join(binDir, 'calls.jsonl');
+  const fakeCli = path.join(binDir, 'feishu-bridge');
+  fs.writeFileSync(
+    fakeCli,
+    `#!${process.execPath}\nrequire('fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n`,
+    { mode: 0o755 },
+  );
+  const transcript = path.join(binDir, 'agy.jsonl');
+  const writeTranscript = (reply: string) =>
+    fs.writeFileSync(
+      transcript,
+      [
+        JSON.stringify({ step_index: 433, created_at: '2026-12-25T13:22:36Z', type: 'USER_INPUT', content: '<USER_REQUEST>优化方向</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 444, type: 'PLANNER_RESPONSE', status: 'DONE', content: reply }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+  const env = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH ?? ''}`,
+    FEISHU_NOTIFY_DEDUP_FILE: path.join(binDir, 'dedup.json'),
+  };
+  delete env.FEISHU_HOOK_DRY_RUN;
+  delete env.FEISHU_BRIDGE_TASK_ID;
+  const run = () =>
+    new Promise<void>((resolve, reject) => {
+      const child = execFile('python3', [script, '--agent', 'antigravity'], { env }, (error) =>
+        error ? reject(error) : resolve(),
+      );
+      child.stdin?.end(
+        JSON.stringify({
+          hookEventName: 'Stop',
+          conversationId: 'agy-conv-9',
+          cwd: '/workspace/demo',
+          transcriptPath: transcript,
+          terminationReason: 'NO_TOOL_CALL',
+          error: '',
+        }),
+      );
+    });
+  writeTranscript('中间进展');
+  await run();
+  writeTranscript('最终结果');
+  await run();
+  writeTranscript('最终结果');
+  await run();
+  const lines = fs.readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
+  assert.equal(lines.length, 2, 'updated content for the same turn is forwarded once; identical repeat is deduped');
+  const key1 = lines[0][lines[0].indexOf('--turn-key') + 1];
+  const key2 = lines[1][lines[1].indexOf('--turn-key') + 1];
+  assert.equal(key1, key2);
+  assert.equal(key1, 'antigravity|agy-conv-9|433:2026-12-25T13:22:36Z');
+  assert.match(lines[0][2], /中间进展/);
+  assert.match(lines[1][2], /最终结果/);
+});
+
+// ---------------------------------------------------------------------------
+// v0.26.0: interactive choice cards (ask / AskUserQuestion hook)
+
+test('bridge: ask choice card sends buttons, resolves on click and handles timeout/cancel/target', async () => {
+  const { bridge, mock, home, ws } = await startBridge();
+  const runtime = JSON.parse(fs.readFileSync(path.join(home, 'runtime.json'), 'utf8'));
+  const base = `http://127.0.0.1:${runtime.port}`;
+  const headers = { Authorization: `Bearer ${runtime.token}`, 'Content-Type': 'application/json' };
+  const postAsk = async (body: any, timeoutMs = 6000) => {
+    const res = await fetch(`${base}/ask`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  const getAsk = async (id: string) =>
+    (await fetch(`${base}/ask/${id}`, { headers: { Authorization: `Bearer ${runtime.token}` } })).json();
+
+  const created = await postAsk({
+    question: '选择部署方案？',
+    detail: '方案 A 更快，方案 B 更稳',
+    options: [{ label: '方案 A', description: '快速上线' }, '方案 B'],
+    workspace: ws,
+    sessionId: 'ask-session-1234',
+    wait: false,
+    timeoutSeconds: 60,
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.body.ok, true);
+  assert.equal(created.body.ask.status, 'pending');
+  const askId = created.body.ask.id as string;
+  assert.match(askId, /^ask_/);
+  const cardRecord = mock.records.find((r) => r.kind === 'send' && r.messageId === created.body.ask.messageIds[0]);
+  assert.ok(cardRecord, 'choice card sent');
+  const card = cardRecord!.card as any;
+  const cardBody = cardText(card);
+  assert.match(cardBody, /需要你选择/);
+  assert.match(cardBody, /\*\*会话\*\*：`ask-session-1234`\n+\*\*需要你选择\*\*/);
+  assert.match(card.header.title.content, /会话 ask-sess/);
+  assert.match(cardBody, /选择部署方案/);
+  assert.match(cardBody, /快速上线/);
+  const actions = card.elements.filter((el: any) => el.tag === 'action').flatMap((el: any) => el.actions);
+  assert.equal(actions.length, 2);
+  assert.deepEqual(actions[0].value, { act: 'ask', askId, optionId: 'opt_1', index: 0 });
+  assert.deepEqual(actions[1].value, { act: 'ask', askId, optionId: 'opt_2', index: 1 });
+
+  const unauth = await mock.injectAction({
+    operatorOpenId: 'ou_stranger',
+    value: { act: 'ask', askId, optionId: 'opt_2', index: 1 },
+  });
+  assert.equal(unauth.toast?.type, 'error');
+  assert.equal((await getAsk(askId)).ask.status, 'pending');
+
+  const clicked = await mock.injectAction({
+    operatorOpenId: 'ou_owner',
+    messageId: created.body.ask.messageIds[0],
+    value: { act: 'ask', askId, optionId: 'opt_2', index: 1 },
+  });
+  assert.equal(clicked.toast?.type, 'success');
+  assert.match(String(clicked.toast?.content), /方案 B/);
+  assert.match(cardText((clicked.card as any).data), /已选择/);
+  assert.match(cardText((clicked.card as any).data), /\*\*会话\*\*：`ask-session-1234`\n+\*\*问题\*\*/);
+  assert.match(cardText((clicked.card as any).data), /方案 B/);
+  const afterClick = (await getAsk(askId)).ask;
+  assert.equal(afterClick.status, 'answered');
+  assert.equal(afterClick.selected.label, '方案 B');
+  assert.equal(afterClick.selected.operatorOpenId, 'ou_owner');
+
+  const again = await mock.injectAction({
+    operatorOpenId: 'ou_owner',
+    value: { act: 'ask', askId, optionId: 'opt_1', index: 0 },
+  });
+  assert.equal(again.toast?.type, 'warning');
+  assert.match(String(again.toast?.content), /已经选择过/);
+  assert.match(cardText((again.card as any).data), /方案 B/);
+
+  const waiting = postAsk(
+    { question: '继续执行吗？', options: ['继续', '停止'], workspace: ws, timeoutSeconds: 30 },
+    8000,
+  );
+  await waitFor(
+    () => mock.records.some((r) => r.kind === 'send' && /继续执行吗/.test(cardText(r.card))),
+    5000,
+    'second ask card',
+  );
+  const secondCard = [...mock.records]
+    .reverse()
+    .find((r) => r.kind === 'send' && /继续执行吗/.test(cardText(r.card)))!;
+  const secondAskId = (secondCard.card as any).elements.find((el: any) => el.tag === 'action').actions[0].value
+    .askId;
+  const clicked2 = await mock.injectAction({
+    operatorOpenId: 'ou_owner',
+    messageId: secondCard.messageId,
+    value: { act: 'ask', askId: secondAskId, optionId: 'opt_1', index: 0 },
+  });
+  assert.equal(clicked2.toast?.type, 'success');
+  const answered = await waiting;
+  assert.equal(answered.status, 200);
+  assert.equal(answered.body.status, 'answered');
+  assert.equal(answered.body.ask.selected.label, '继续');
+
+  const beforePatches = mock.records.length;
+  const timedOut = await postAsk(
+    { question: '超时测试', options: ['A', 'B'], workspace: ws, timeoutSeconds: 1 },
+    6000,
+  );
+  assert.equal(timedOut.status, 200);
+  assert.equal(timedOut.body.status, 'timeout');
+  assert.equal(timedOut.body.ask.status, 'expired');
+  await waitFor(
+    () => mock.records.slice(beforePatches).some((r) => r.kind === 'patch' && /选择已过期/.test(cardText(r.card))),
+    5000,
+    'expired card patch',
+  );
+
+  const targeted = await postAsk({
+    question: '指定群选择',
+    options: ['OK'],
+    target: 'oc_custom_chat',
+    wait: false,
+    timeoutSeconds: 60,
+  });
+  assert.equal(targeted.status, 200);
+  const targetSend = mock.records.find(
+    (r) =>
+      r.kind === 'send' &&
+      r.target?.receiveId === 'oc_custom_chat' &&
+      /指定群选择/.test(cardText(r.card)),
+  );
+  assert.ok(targetSend, 'explicit target used');
+  const cancel = await fetch(`${base}/ask/${targeted.body.ask.id}/cancel`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${runtime.token}` },
+  }).then((r) => r.json());
+  assert.equal(cancel.ok, true);
+  assert.equal(cancel.ask.status, 'cancelled');
+  await waitFor(
+    () => mock.records.some((r) => r.kind === 'patch' && /选择已取消/.test(cardText(r.card))),
+    5000,
+    'cancelled card patch',
+  );
+  await bridge.dispose();
+});
+
+test('cli: feishu-bridge ask sends a choice card, blocks for the click and prints the selected option', async () => {
+  const { bridge, mock, home, ws } = await startBridge();
+  const runCli = (args: string[], extraEnv: Record<string, string> = {}) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      const env: Record<string, string | undefined> = { ...process.env, FEISHU_BRIDGE_HOME: home, ...extraEnv };
+      for (const key of ['CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID', 'ANTIGRAVITY_CONVERSATION_ID']) {
+        if (!(key in extraEnv)) delete env[key];
+      }
+      execFile(
+        process.execPath,
+        [cliPath, ...args],
+        { env: env as NodeJS.ProcessEnv },
+        (error, stdout, stderr) => {
+          resolve({ code: error ? Number((error as any).code) || 1 : 0, stdout, stderr });
+        },
+      );
+    });
+  const pending = runCli([
+    'ask',
+    '发布方式？',
+    '--option',
+    '直接发布|立即上线',
+    '--option',
+    '先灰度',
+    '--workspace',
+    ws,
+  ]);
+  await waitFor(
+    () => mock.records.some((r) => r.kind === 'send' && /发布方式/.test(cardText(r.card))),
+    8000,
+    'cli ask card',
+  );
+  const send = [...mock.records]
+    .reverse()
+    .find((r) => r.kind === 'send' && /发布方式/.test(cardText(r.card)))!;
+  const card = send.card as any;
+  assert.match(cardText(card), /直接发布/);
+  assert.match(cardText(card), /立即上线/);
+  const action = card.elements.find((el: any) => el.tag === 'action').actions[0];
+  await mock.injectAction({ operatorOpenId: 'ou_owner', messageId: send.messageId, value: action.value });
+  const done = await pending;
+  assert.equal(done.code, 0, done.stderr);
+  assert.match(done.stdout, /用户已在飞书选择：直接发布/);
+  const status = await runCli(['ask-status', String(action.value.askId), '--json']);
+  assert.equal(status.code, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).ask.selected.label, '直接发布');
+
+  // Without --session-id the CLI picks up the invoking agent's session id from the environment.
+  const envAsk = await runCli(
+    ['ask', '带环境会话的问题？', '--option', '好', '--option', '不', '--workspace', ws, '--no-wait'],
+    { CLAUDE_CODE_SESSION_ID: 'cli-env-session-1' },
+  );
+  assert.equal(envAsk.code, 0, envAsk.stderr);
+  await waitFor(
+    () => mock.records.some((r) => r.kind === 'send' && /带环境会话的问题/.test(cardText(r.card))),
+    8000,
+    'cli env ask card',
+  );
+  const envCard = [...mock.records]
+    .reverse()
+    .find((r) => r.kind === 'send' && /带环境会话的问题/.test(cardText(r.card)))!;
+  assert.match(
+    cardText(envCard.card),
+    /\*\*会话\*\*：`cli-env-session-1`\n+\*\*需要你选择\*\*：带环境会话的问题/,
+  );
+
+  const timedOut = await runCli([
+    'ask',
+    '没人选',
+    '--option',
+    'A',
+    '--option',
+    'B',
+    '--workspace',
+    ws,
+    '--timeout',
+    '1',
+  ]);
+  assert.equal(timedOut.code, 3);
+  assert.match(timedOut.stderr, /等待飞书选择超时/);
+  await bridge.dispose();
+});
+
+test('ask hook: AskUserQuestion routes options to feishu-bridge ask and returns the chosen option', () => {
+  const script = path.join(here, '..', 'scripts', 'feishu-ask-hook.py');
+  const binDir = tempDir('fb-ask-bin-');
+  const cli = path.join(binDir, 'feishu-bridge');
+  const calls = path.join(binDir, 'calls.jsonl');
+  const mode = path.join(binDir, 'mode');
+  fs.writeFileSync(
+    cli,
+    [
+      '#!/bin/sh',
+      'python3 - "$@" <<\'PY\'',
+      'import json, os, sys',
+      'open(os.environ["CALLS"], "a", encoding="utf-8").write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\\n")',
+      'if open(os.environ["MODE"], encoding="utf-8").read().strip() == "fail":',
+      '    sys.exit(1)',
+      'print(json.dumps({"ok": True, "status": "answered", "ask": {"id": "ask_fake", "selected": {"label": "方案 B"}}}, ensure_ascii=False))',
+      'PY',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(mode, 'ok');
+  const payload = {
+    session_id: 'sess-hook',
+    cwd: '/tmp/proj',
+    tool_name: 'AskUserQuestion',
+    tool_input: {
+      questions: [
+        {
+          header: '部署方案',
+          question: '如何上线？',
+          multiSelect: false,
+          options: [
+            { label: '方案 A', description: '立即上线' },
+            { label: '方案 B', description: '先灰度' },
+          ],
+        },
+      ],
+    },
+  };
+  const env = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH ?? ''}`,
+    CALLS: calls,
+    MODE: mode,
+    CLAUDE_CODE_ENTRYPOINT: 'claude-vscode',
+  };
+  const out = execFileSync('python3', [script], { input: JSON.stringify(payload), env, encoding: 'utf8' });
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.hookSpecificOutput.hookEventName, 'PreToolUse');
+  assert.equal(parsed.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(parsed.hookSpecificOutput.permissionDecisionReason, /方案 B/);
+  assert.match(parsed.hookSpecificOutput.permissionDecisionReason, /部署方案/);
+  const callArgs = JSON.parse(fs.readFileSync(calls, 'utf8').trim().split('\n')[0]) as string[];
+  assert.equal(callArgs[0], 'ask');
+  assert.ok(callArgs.includes('方案 A|立即上线'));
+  assert.ok(callArgs.includes('方案 B|先灰度'));
+  const sourceIdx = callArgs.indexOf('--source');
+  assert.equal(callArgs[sourceIdx + 1], 'vscode');
+
+  const other = execFileSync('python3', [script], {
+    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ls' } }),
+    env,
+    encoding: 'utf8',
+  });
+  assert.equal(other.trim(), '');
+  const multi = JSON.parse(JSON.stringify(payload));
+  multi.tool_input.questions[0].multiSelect = true;
+  const multiOut = execFileSync('python3', [script], { input: JSON.stringify(multi), env, encoding: 'utf8' });
+  assert.equal(multiOut.trim(), '');
+
+  fs.writeFileSync(mode, 'fail');
+  const failOut = execFileSync('python3', [script], { input: JSON.stringify(payload), env, encoding: 'utf8' });
+  assert.equal(failOut.trim(), '');
+});
+
+// ---------------------------------------------------------------------------
+// v0.23.0: standalone execution core (daemon / sidecar)
+
+test('daemon: standalone core serves HTTP API, runs virtual-workspace tasks, notifies and updates settings', async () => {
+  const home = tempDir('fb-daemon-home-');
+  const ws = tempDir('fb-daemon-ws-');
+  fs.mkdirSync(path.join(home, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'data', 'extra-workspaces.json'), JSON.stringify([{ name: 'demo', path: ws }]));
+  const settings = makeSettings({
+    apiPort: 21000 + Math.floor(Math.random() * 20000),
+    transport: 'mock',
+    allowedOpenIds: ['ou_owner'],
+    customCommand: process.execPath,
+    customArgs: [fakeAgent, '{prompt}'],
+  });
+  writeDaemonSettings(home, settings);
+  const logs: string[] = [];
+  const host = new DaemonHost({ homeDir: home, log: (line) => logs.push(line) });
+  cleanups.push(() => host.dispose());
+  await host.start();
+
+  const runtime = readDaemonRuntime(home);
+  assert.ok(runtime && runtime.daemon === true, 'daemon runtime advertised');
+  assert.equal(runtime?.version, BRIDGE_VERSION);
+  const client = new DaemonClient(home);
+  await client.refreshNow();
+  assert.equal(client.connState, 'mock');
+  assert.equal(client.canNotify(), true);
+  assert.ok(
+    (client.status as any).workspaces.some((w: any) => path.resolve(w.path) === path.resolve(ws)),
+    'daemon exposes extra virtual workspace',
+  );
+
+  const task = await client.dispatchLocalTask('daemon hello', { workspace: ws, source: 'vscode' });
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    await client.refreshNow();
+    const cur = client.tasks.getTask(task.id);
+    if (cur?.status === 'succeeded' || cur?.status === 'failed') break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const done = client.tasks.getTask(task.id);
+  assert.equal(done?.status, 'succeeded');
+  assert.match(String(done?.result), /结果：daemon hello 完成/);
+  const detail = await client.getTaskDetail(task.id);
+  assert.ok(detail && /daemon hello/.test(detail.log), 'full log fetched over HTTP');
+
+  const sent = await client.notify({
+    title: '执行核心测试',
+    body: 'hello from daemon',
+    level: 'success',
+    workspace: ws,
+    taskSummary: 'daemon test',
+  });
+  assert.ok(String(sent.messageId).startsWith('mock-msg-'));
+  const outbox = fs.readFileSync(path.join(home, 'data', 'mock-outbox.jsonl'), 'utf8');
+  assert.match(outbox, /执行核心测试/);
+
+  await client.updateSettings(makeSettings({ ...settings, maxConcurrentTasks: 2 }));
+  assert.equal(host.settings.maxConcurrentTasks, 2);
+  const saved = JSON.parse(fs.readFileSync(path.join(home, 'data', 'daemon-settings.json'), 'utf8'));
+  assert.equal(saved.maxConcurrentTasks, 2);
+  await host.dispose();
+  assert.equal(readDaemonRuntime(home), null, 'runtime.json removed after shutdown');
+});
+
+test('daemon: routes tasks for a registered window workspace to that WindowAgent', async () => {
+  const home = tempDir('fb-daemon-win-');
+  const ws = tempDir('fb-daemon-winws-');
+  fs.writeFileSync(path.join(ws, 'README.md'), '# win\n');
+  const agent = new WindowAgent({
+    homeDir: home,
+    windowId: 'w-test-1',
+    getWorkspaces: () => [{ name: 'winws', path: ws }],
+    log: () => undefined,
+    deliverClaudeChat: async () => ({ ok: true, mode: 'panel-input' }),
+  });
+  cleanups.push(() => agent.stop());
+  await agent.start();
+  const settings = makeSettings({
+    apiPort: 21000 + Math.floor(Math.random() * 20000),
+    transport: 'mock',
+    allowedOpenIds: ['ou_owner'],
+    customCommand: process.execPath,
+    customArgs: [fakeAgent, '{prompt}'],
+  });
+  writeDaemonSettings(home, settings);
+  const host = new DaemonHost({ homeDir: home, log: () => undefined });
+  cleanups.push(() => host.dispose());
+  await host.start();
+  const client = new DaemonClient(home);
+  await client.refreshNow();
+  const listed = (client.status as any).workspaces.find((w: any) => path.resolve(w.path) === path.resolve(ws));
+  assert.ok(listed, 'window workspace visible to daemon');
+  assert.equal(listed.windowId, 'w-test-1');
+  const task = await client.dispatchLocalTask('routed via window', { workspace: ws, source: 'vscode' });
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    await client.refreshNow();
+    const cur = client.tasks.getTask(task.id);
+    if (cur?.status === 'succeeded' || cur?.status === 'failed') break;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  const done = client.tasks.getTask(task.id);
+  assert.equal(done?.status, 'succeeded', `routed task status ${done?.status}: ${done?.error ?? ''}`);
+  assert.match(String(done?.result), /结果：routed via window 完成/);
+  await host.dispose();
+});
+
+test('daemon: dist/daemon.js starts standalone, writes daemon runtime, and exits cleanly on SIGTERM', async () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const daemonEntry = path.join(here, '..', 'dist', 'daemon.js');
+  assert.ok(fs.existsSync(daemonEntry), 'dist/daemon.js missing — run npm run build first');
+  const home = tempDir('fb-daemon-proc-');
+  writeDaemonSettings(
+    home,
+    makeSettings({
+      apiPort: 21000 + Math.floor(Math.random() * 20000),
+      transport: 'mock',
+      allowedOpenIds: ['ou_owner'],
+    }),
+  );
+  const child = spawn(process.execPath, [daemonEntry, '--home', home], {
+    stdio: 'ignore',
+    env: { ...process.env, FEISHU_BRIDGE_HOME: home, FEISHU_BRIDGE_DAEMON_IDLE_MS: '0' },
+  });
+  cleanups.push(() => {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      /* ignore */
+    }
+  });
+  const client = new DaemonClient(home);
+  let ready = false;
+  for (let i = 0; i < 60; i += 1) {
+    await new Promise((r) => setTimeout(r, 200));
+    const rt = readDaemonRuntime(home);
+    if (rt && rt.daemon === true && rt.pid === child.pid) {
+      try {
+        await client.refreshNow();
+        if (client.connState === 'mock') {
+          ready = true;
+          break;
+        }
+      } catch {
+        /* still starting */
+      }
+    }
+  }
+  assert.equal(ready, true, 'daemon child did not become ready');
+  assert.equal(readDaemonRuntime(home)?.version, BRIDGE_VERSION);
+  const exited = new Promise<number | null>((resolve) => child.once('exit', (code) => resolve(code)));
+  child.kill('SIGTERM');
+  assert.equal(await exited, 0);
+  assert.equal(readDaemonRuntime(home), null, 'runtime.json removed after SIGTERM');
+});
+
+test('workspace isolation: terminal-cli group never collides with a real workspace sharing the same latest cwd path', async () => {
+  const wsAlpha = tempDir('fb-key-alpha-');
+  const { bridge, mock, workspaces } = await startBridge(
+    { allowGroupChats: true },
+    {
+      extraWorkspaces: [
+        { name: 'alpha', path: wsAlpha },
+        { name: 'terminal-cli', path: wsAlpha, virtual: true },
+      ],
+    },
+  );
+  // Make sure the real workspace is discoverable by the task manager and the terminal-cli
+  // virtual workspace deliberately shares its path (latest terminal cwd == alpha).
+  assert.ok(workspaces.some((w) => w.name === 'terminal-cli' && w.path === wsAlpha));
+  const groupA = { chatId: 'oc_group_alpha', chatType: 'group', mentionedBot: true };
+  const groupT = { chatId: 'oc_group_term', chatType: 'group', mentionedBot: true };
+  await mock.injectMessage(incoming('/notify on', groupA));
+  await mock.injectMessage(incoming('/notify on', groupT));
+  await waitFor(
+    () => mock.records.filter((r) => cardText(r.card).includes('已开启本群通知')).length >= 2,
+    3000,
+    'notify on',
+  );
+  await mock.injectMessage(incoming('/ws alpha', groupA));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'groupA -> alpha');
+  await mock.injectMessage(incoming('/ws terminal-cli', groupT));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'term -> terminal-cli');
+
+  // Task sent in the terminal-cli group must resolve to the virtual terminal-cli workspace
+  // (not the real alpha workspace that happens to share the current terminal cwd).
+  const termMsg = incoming('terminal cli isolated task', groupT);
+  await mock.injectMessage(termMsg);
+  await waitFor(
+    () => bridge.tasks.tasks.some((t) => t.prompt === 'terminal cli isolated task' && t.status === 'succeeded'),
+    10000,
+    'terminal task done',
+  );
+  const termTask = bridge.tasks.tasks.find((t) => t.prompt === 'terminal cli isolated task')!;
+  assert.equal(termTask.workspaceName, 'terminal-cli');
+  assert.equal(termTask.workspaceKey, '@terminal-cli');
+  assert.equal(termTask.workspace, wsAlpha);
+  assert.equal(termTask.windowId, undefined);
+  const termCards = mock.records.filter((r) => cardText(r.card).includes('terminal cli isolated task'));
+  assert.ok(termCards.some((r) => r.kind === 'reply' && r.replyTo === termMsg.messageId), 'card replied in terminal-cli group');
+  assert.ok(
+    !termCards.some((r) => r.kind === 'send' && r.target?.receiveId === 'oc_group_alpha'),
+    'terminal-cli task card must not leak into the real alpha group',
+  );
+
+  // Task sent in the real alpha group must not mirror into the terminal-cli group even
+  // though both workspaces currently resolve to the same path.
+  const alphaMsg = incoming('alpha isolated task', groupA);
+  await mock.injectMessage(alphaMsg);
+  await waitFor(
+    () => bridge.tasks.tasks.some((t) => t.prompt === 'alpha isolated task' && t.status === 'succeeded'),
+    10000,
+    'alpha task done',
+  );
+  const alphaTask = bridge.tasks.tasks.find((t) => t.prompt === 'alpha isolated task')!;
+  assert.equal(alphaTask.workspaceName, 'alpha');
+  assert.equal(alphaTask.workspaceKey, wsAlpha);
+  const alphaCards = mock.records.filter((r) => cardText(r.card).includes('alpha isolated task'));
+  assert.ok(alphaCards.some((r) => r.kind === 'reply' && r.replyTo === alphaMsg.messageId), 'card replied in alpha group');
+  assert.ok(
+    !alphaCards.some((r) => r.kind === 'send' && r.target?.receiveId === 'oc_group_term'),
+    'real workspace task card must not leak into the terminal-cli group',
+  );
+
+  // A terminal-sourced completion notification still reaches both alpha and terminal-cli
+  // groups when the terminal-cli cwd matches alpha (existing documented behavior).
+  const base = mock.records.length;
+  await bridge.notify({ title: 'terminal codex', body: 'done', workspace: wsAlpha, agent: 'codex', source: 'terminal' });
+  const notified = mock.records
+    .slice(base)
+    .filter((r) => r.kind === 'send' && r.target?.receiveIdType === 'chat_id')
+    .map((r) => r.target!.receiveId)
+    .sort();
+  assert.deepEqual(notified, ['oc_group_alpha', 'oc_group_term']);
+  await bridge.dispose();
+});
+
+function localIso(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+test('session aliases: stale Claude/Codex sessions resolve through switch prompts and chained switches', () => {
+  const home = tempDir('fb-alias-');
+  const ws = tempDir('fb-alias-ws-');
+  const switchedAt = Date.now() - 60_000;
+  const oldId = '11111111-1111-4111-8111-111111111111';
+  const midId = '22222222-2222-4222-8222-222222222222';
+  const newId = '33333333-3333-4333-8333-333333333333';
+  const projectDir = claudeProjectDir(ws, path.join(home, '.claude', 'projects'));
+  fs.mkdirSync(projectDir, { recursive: true });
+  const claudeLine = (sessionId: string, text: string, ts: number) =>
+    JSON.stringify({
+      type: 'user',
+      sessionId,
+      cwd: ws,
+      timestamp: new Date(ts).toISOString(),
+      message: { role: 'user', content: [{ type: 'text', text }] },
+    });
+  fs.writeFileSync(path.join(projectDir, `${oldId}.jsonl`), claudeLine(oldId, 'old task', switchedAt - 600_000) + '\n');
+  fs.writeFileSync(
+    path.join(projectDir, `${midId}.jsonl`),
+    claudeLine(
+      midId,
+      `你是接手 claude 工作的 Claude Code 会话。上下文过长自动切换。旧会话完整记录：/tmp/${oldId}.jsonl`,
+      switchedAt + 4000,
+    ) + '\n',
+  );
+  fs.writeFileSync(
+    path.join(projectDir, `${newId}.jsonl`),
+    claudeLine(
+      newId,
+      `你是接手 claude 工作的 Claude Code 会话。上下文过长自动切换。旧会话完整记录：/tmp/${midId}.jsonl`,
+      switchedAt + 80_000,
+    ) + '\n',
+  );
+  const stateDir = path.join(home, '.local', 'state', 'agent-brain');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(stateDir, 'switch.json'),
+    JSON.stringify({
+      auto_switched: {
+        [`claude|${ws}|${oldId}`]: {
+          agent: 'claude',
+          project: ws,
+          session_id: oldId,
+          at: localIso(switchedAt),
+          launch: { mode: 'in-terminal', status: 'launched' },
+        },
+      },
+    }),
+  );
+  const claudeAlias = resolveSessionAlias({ sessionId: oldId, workspace: ws, agent: 'claude', homeDir: home });
+  assert.ok(claudeAlias);
+  assert.equal(claudeAlias!.to, newId);
+  assert.deepEqual(claudeAlias!.chain, [oldId, midId, newId]);
+  assert.equal(claudeAlias!.detectedBy, 'switch-state+transcript');
+
+  // Codex: same switch prompt link, read from ~/.codex/sessions YYYY/MM/DD/rollout-*.jsonl.
+  const codexRoot = path.join(home, '.codex', 'sessions');
+  const codexDay = path.join(codexRoot, '2026', '12', '26');
+  fs.mkdirSync(codexDay, { recursive: true });
+  const codexOld = '44444444-4444-4444-8444-444444444444';
+  const codexNew = '55555555-5555-4555-8555-555555555555';
+  const codexFile = path.join(codexDay, `rollout-2026-12-26T00-01-27-${codexNew}.jsonl`);
+  fs.writeFileSync(
+    codexFile,
+    [
+      JSON.stringify({
+        timestamp: new Date(switchedAt).toISOString(),
+        type: 'session_meta',
+        payload: { session_id: codexNew, cwd: ws, timestamp: new Date(switchedAt).toISOString() },
+      }),
+      JSON.stringify({
+        timestamp: new Date(switchedAt + 5000).toISOString(),
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [
+            {
+              type: 'input_text',
+              text: `你是接手 codex 工作的 Codex 会话。上下文过长自动切换。旧会话完整记录：/tmp/${codexOld}.jsonl`,
+            },
+          ],
+        },
+      }),
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(stateDir, 'switch.json'),
+    JSON.stringify({
+      auto_switched: {
+        [`codex|${ws}|${codexOld}`]: {
+          agent: 'codex',
+          project: ws,
+          session_id: codexOld,
+          at: localIso(switchedAt),
+          launch: { mode: 'terminal', status: 'launched' },
+        },
+      },
+    }),
+  );
+  const codexAlias = resolveSessionAlias({ sessionId: codexOld, workspace: ws, agent: 'codex', homeDir: home });
+  assert.ok(codexAlias);
+  assert.equal(codexAlias!.to, codexNew);
+  assert.equal(resolveSessionAlias({ sessionId: codexNew, workspace: ws, agent: 'codex', homeDir: home }), undefined);
+});
+
+test('bridge: quoting an old completion card redirects to the new session after a context switch', async () => {
+  const calls: QuotedDeliveryRequest[] = [];
+  const { bridge, mock, home, ws } = await startBridge(
+    {},
+    {
+      deliverClaudeChat: async (request) => {
+        calls.push(request);
+        return { ok: true, mode: 'terminal-input' };
+      },
+    },
+  );
+  const oldId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const newId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const sent = await bridge.notify({
+    title: 'Claude Code 完成（终端） · demo',
+    body: 'ok',
+    workspace: ws,
+    sessionId: oldId,
+    agent: 'claude',
+    source: 'terminal',
+  });
+  assert.ok(sent.messageId);
+  const projectDir = claudeProjectDir(ws, path.join(home, '.claude', 'projects'));
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(projectDir, `${newId}.jsonl`),
+    JSON.stringify({
+      type: 'user',
+      sessionId: newId,
+      cwd: ws,
+      timestamp: new Date().toISOString(),
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: `你是接手 claude 工作的 Claude Code 会话。上下文过长自动切换。旧会话完整记录：/tmp/${oldId}.jsonl`,
+          },
+        ],
+      },
+    }) + '\n',
+  );
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('继续刚才的任务'), quotedMessageId: sent.messageId });
+  await waitFor(() => calls.length === 1, 5000, 'redirected terminal delivery');
+  assert.equal(calls[0].sessionId, newId, 'delivered to the successor session');
+  assert.equal(calls[0].prompt, '继续刚才的任务');
+  const newCard = await bridge.notify({
+    title: 'Claude Code 完成（终端） · demo',
+    body: 'new ok',
+    workspace: ws,
+    sessionId: newId,
+    agent: 'claude',
+    source: 'terminal',
+  });
+  assert.ok(newCard.messageId);
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('已投递到终端会话')),
+    5000,
+    'redirected delivery ack',
+  );
+  const ack = mock.records
+    .slice(before)
+    .filter((r) => r.kind === 'reply')
+    .map((r) => cardText(r.card))
+    .join('\n');
+  assert.match(ack, /已自动投递到新会话/);
+  assert.match(ack, new RegExp(oldId.slice(0, 8)));
+  assert.match(ack, new RegExp(newId.slice(0, 8)));
+  const stored = JSON.parse(fs.readFileSync(path.join(home, 'data', 'quoted-contexts.json'), 'utf8')) as any;
+  assert.equal(stored[sent.messageId].sessionId, newId);
+  assert.equal(stored[sent.messageId].redirectedFrom, oldId);
+  assert.equal(stored[newCard.messageId].sessionId, newId);
+  assert.equal(stored[newCard.messageId].redirectedFrom, undefined, 'new-session card is not marked as redirected');
+  assert.equal(bridge.tasks.tasks.length, 0, 'redirected delivery must not create a headless task');
+
+  // Quoting the same (already redirected) card again uses the new session directly.
+  await mock.injectMessage({ ...incoming('再补一句'), quotedMessageId: sent.messageId });
+  await waitFor(() => calls.length === 2, 5000, 'second delivery to redirected session');
+  assert.equal(calls[1].sessionId, newId);
+  await bridge.dispose();
 });

@@ -54,7 +54,7 @@ import { byteLength, chunkText, ensureDirSync, firstLine, formatClock, formatDur
 import { normalizeVoiceCommand, transcribeAudioBuffer } from './voice.ts';
 import type { QuotedDeliveryRequest, QuotedDeliveryResult } from './types.ts';
 
-export const BRIDGE_VERSION = '0.26.3';
+export const BRIDGE_VERSION = '0.26.4';
 
 const AGENT_CHOICES = ['claude', 'codex', 'custom'];
 

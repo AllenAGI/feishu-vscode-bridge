@@ -2248,6 +2248,68 @@ test('mobileLinks: rewrites local file media links to the LAN file gateway with 
   assert.ok(disabled.includes('file:///srv/media/videos/studio/项目 a/film.mp4'));
 });
 
+test('mobile file gateway: MP4 with non-AAC audio is remuxed to AAC for phone playback', async (t) => {
+  try {
+    execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' });
+    execFileSync('ffprobe', ['-version'], { stdio: 'ignore' });
+  } catch {
+    t.skip('ffmpeg/ffprobe not available');
+    return;
+  }
+  const dir = tempDir('fb-media-');
+  const makeClip = (output: string, audioCodec: string, extra: string[]) =>
+    execFileSync(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'testsrc=size=64x64:rate=10',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=440:sample_rate=44100',
+        '-t',
+        '0.4',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        audioCodec,
+        ...extra,
+        output,
+      ],
+      { stdio: 'ignore' },
+    );
+  const mp3Clip = path.join(dir, 'mp3-film.mp4');
+  makeClip(mp3Clip, 'libmp3lame', ['-b:a', '96k']);
+  const cacheDir = path.join(dir, 'media-cache');
+  process.env.FEISHU_BRIDGE_MEDIA_CACHE = cacheDir;
+  cleanups.push(() => {
+    delete process.env.FEISHU_BRIDGE_MEDIA_CACHE;
+  });
+  const mod = await import('../scripts/mobile-lan-proxy.mjs');
+  const served = await mod.ensureMobileCompatibleMp4(mp3Clip, fs.statSync(mp3Clip));
+  assert.notEqual(served, mp3Clip, 'non-AAC MP4 is served from the remuxed cache');
+  assert.ok(served.startsWith(cacheDir));
+  assert.ok(fs.existsSync(served));
+  const servedCodec = execFileSync(
+    'ffprobe',
+    ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name', '-of', 'default=nw=1:nk=1', served],
+    { encoding: 'utf8' },
+  ).trim();
+  assert.equal(servedCodec, 'aac');
+  // Already-AAC MP4 is served directly with no extra copy.
+  const aacClip = path.join(dir, 'aac-film.mp4');
+  makeClip(aacClip, 'aac', ['-b:a', '96k']);
+  assert.equal(await mod.ensureMobileCompatibleMp4(aacClip, fs.statSync(aacClip)), aacClip);
+});
+
 test('bridge: mobile-lan.json rewrites loopback links in task cards and notify cards', async () => {
   const { bridge, mock, home } = await startBridge();
   fs.writeFileSync(

@@ -233,7 +233,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === '--version' || command === '-v') {
-    process.stdout.write('feishu-bridge 0.26.3\n');
+    process.stdout.write('feishu-bridge 0.26.4\n');
     return;
   }
 

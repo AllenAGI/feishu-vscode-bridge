@@ -448,3 +448,9 @@ bash scripts/install-local.sh   # 构建 + 打包 + 安装进 WSL 的 VS Code Se
 
 - 源码：`src/core/` 是不依赖 `vscode` 的纯 Node 逻辑（TaskManager、Bridge、卡片、飞书/模拟传输、HTTP API），可以单独测试；`src/extension.ts` 只做 VS Code 集成（树视图、状态栏、命令、SecretStorage、单主窗口锁、VS Code 任务监听）；`src/cli.ts` 是命令行。
 - 安装后需要在 VS Code 里 **开发人员: 重新加载窗口**（或重开窗口）让新版本扩展生效。
+
+**手机飞书视频无声修复（v0.26.4）**
+
+- 现象与原因：手机飞书里打开电脑侧 `film.mp4` 能播放画面但没有声音。排查发现视频本身有正常音量（`mean_volume -18.3 dB`），但音频轨道是 **MP3-in-MP4**（`codec_name=mp3`、`codec_tag=mp4a`）；桌面浏览器可解，iOS/手机端原生播放器通常按 `mp4a` 当 AAC 解码，结果静音。部分 Director/ffmpeg 产物会默认用 `libmp3lame` 写 MP4。
+- 修复（文件网关热生效，无需重载 VS Code）：`scripts/mobile-lan-proxy.mjs` 在 `/_files/` 提供 `.mp4/.m4v` 前先用 `ffprobe` 检查音频编码；不是 AAC（如 mp3/pcm）时，用 `ffmpeg -c:v copy -c:a aac -b:a 192k -movflags +faststart` 只转码音频、视频流原样复制，输出缓存到 `~/.cache/feishu-bridge/media/<hash>-<mtime>-<size>.mp4`，同一次文件后续 Range 请求直接走缓存并记住判断结果；音频已是 AAC 或无音轨的文件保持原文件直出。转码失败会自动回退原文件并写日志。
+- 验证：真实 `film.mp4` 经网关首次请求约 2.7s 生成缓存，之后 HEAD/Range 约 60–80ms；缓存文件 `ffprobe` 为 `h264 + aac`，`volumedetect` 音量与原文件一致（`-18.3 dB` 均值 / `-1.7 dB` 峰值）。代理服务已重启，正在运行新逻辑。

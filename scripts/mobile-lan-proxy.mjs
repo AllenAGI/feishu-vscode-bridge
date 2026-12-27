@@ -24,10 +24,183 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 export const PROXY_PORT_OFFSET = 30000;
 const MAX_REWRITE_BYTES = 16 * 1024 * 1024;
+const MP4_EXTENSIONS = new Set(['.mp4', '.m4v']);
+const PHONE_SAFE_AUDIO_CODECS = new Set(['aac']);
+const pendingMediaPreparations = new Map();
+const mediaDecisions = new Map();
+
+function mediaCacheDir() {
+  return process.env.FEISHU_BRIDGE_MEDIA_CACHE || path.join(os.homedir(), '.cache', 'feishu-bridge', 'media');
+}
+
+function runCommand(command, args, timeoutMs) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timer;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+    let child;
+    try {
+      child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      resolve({ code: -1, stdout: '', stderr: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+      finish({ code: -2, stdout, stderr: `${stderr}\ntimeout after ${timeoutMs}ms` });
+    }, timeoutMs);
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length < 64 * 1024) stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 64 * 1024) stderr += chunk.toString('utf8');
+    });
+    child.on('error', (error) => finish({ code: -1, stdout, stderr: `${stderr}${error.message}` }));
+    child.on('close', (code) => finish({ code: code ?? -1, stdout, stderr }));
+  });
+}
+
+async function probeAudioCodecs(filePath) {
+  const result = await runCommand(
+    'ffprobe',
+    ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=codec_name', '-of', 'default=nw=1:nk=1', filePath],
+    15_000,
+  );
+  if (result.code !== 0) return null;
+  return result.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+async function transcodeAudioToAac(inputPath, outputPath) {
+  const tmpPath = `${outputPath}.${process.pid}.${Date.now()}.tmp`;
+  const result = await runCommand(
+    'ffmpeg',
+    [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-y',
+      '-nostdin',
+      '-i',
+      inputPath,
+      '-map',
+      '0:v:0?',
+      '-map',
+      '0:a:0?',
+      '-c:v',
+      'copy',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      '-ac',
+      '2',
+      '-ar',
+      '44100',
+      '-movflags',
+      '+faststart',
+      '-f',
+      'mp4',
+      tmpPath,
+    ],
+    5 * 60_000,
+  );
+  if (result.code !== 0) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      /* ignore */
+    }
+    throw new Error((result.stderr || `ffmpeg exited with ${result.code}`).trim().slice(0, 500));
+  }
+  fs.renameSync(tmpPath, outputPath);
+}
+
+/**
+ * Phones (especially iOS / Feishu's native player) often play an MP4's H.264
+ * video but stay silent when the audio track is MP3/PCM (common when desktop
+ * ffmpeg encodes MP3-in-MP4). Remux such files once into a cached AAC copy
+ * (video stream copied, no re-encode) so the served link is universally playable.
+ */
+export async function ensureMobileCompatibleMp4(filePath, stat) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (!MP4_EXTENSIONS.has(ext)) return filePath;
+  const resolved = path.resolve(filePath);
+  const mtime = Math.round(stat.mtimeMs);
+  const verdictKey = `${resolved}|${mtime}|${stat.size}`;
+  const remember = (value) => {
+    if (mediaDecisions.size >= 500) {
+      const oldest = mediaDecisions.keys().next().value;
+      if (oldest !== undefined) mediaDecisions.delete(oldest);
+    }
+    mediaDecisions.set(verdictKey, value);
+    return value;
+  };
+  const previous = mediaDecisions.get(verdictKey);
+  if (previous) {
+    if (previous === resolved) return resolved;
+    try {
+      if (fs.statSync(previous).isFile()) return previous;
+    } catch {
+      /* cache file was removed; rebuild below */
+    }
+    mediaDecisions.delete(verdictKey);
+  }
+  const codecs = await probeAudioCodecs(resolved);
+  if (!codecs || !codecs.length || codecs.every((codec) => PHONE_SAFE_AUDIO_CODECS.has(codec))) {
+    return remember(resolved);
+  }
+  const hash = createHash('sha1').update(resolved).digest('hex').slice(0, 16);
+  const target = path.join(mediaCacheDir(), `${hash}-${mtime}-${stat.size}.mp4`);
+  try {
+    const cached = fs.statSync(target);
+    if (cached.isFile() && cached.size > 0) return remember(target);
+  } catch {
+    /* not cached yet */
+  }
+  let pending = pendingMediaPreparations.get(target);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        await transcodeAudioToAac(resolved, target);
+        console.log(
+          `[mobile-lan-proxy] 已将 ${path.basename(resolved)} 的音频 ${codecs.join(',')} 转为 AAC 以兼容手机播放`,
+        );
+        return target;
+      } catch (error) {
+        console.error(
+          `[mobile-lan-proxy] 转码音频失败，回退原文件 ${resolved}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return resolved;
+      } finally {
+        pendingMediaPreparations.delete(target);
+      }
+    })();
+    pendingMediaPreparations.set(target, pending);
+  }
+  const result = await pending;
+  return remember(result);
+}
 
 function configFile() {
   const home = process.env.FEISHU_BRIDGE_HOME || path.join(os.homedir(), '.feishu-vscode-bridge');
@@ -149,78 +322,102 @@ function sendText(res, status, text) {
   res.end(text);
 }
 
-function serveLocalFile(req, res, filePath) {
+async function serveLocalFile(req, res, filePath) {
   let stat;
+  let resolved;
   try {
-    stat = fs.statSync(filePath);
-  } catch {
-    sendText(res, 404, 'Not found');
-    return;
-  }
-  const total = stat.size;
-  const type = MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
-  const baseHeaders = {
-    'content-type': type,
-    'accept-ranges': 'bytes',
-    'cache-control': 'no-cache',
-    'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(path.basename(filePath))}`,
-    'x-content-type-options': 'nosniff',
-  };
-  const method = String(req.method || 'GET').toUpperCase();
-  const rangeHeader = req.headers.range;
-  if (rangeHeader) {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
-    if (match) {
-      let start;
-      let end;
-      if (match[1] === '' && match[2] !== '') {
-        const suffix = Number(match[2]);
-        start = Math.max(0, total - suffix);
-        end = total - 1;
-      } else {
-        start = Number(match[1]);
-        end = match[2] === '' ? total - 1 : Math.min(total - 1, Number(match[2]));
-      }
-      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= total) {
-        res.writeHead(416, { ...baseHeaders, 'content-range': `bytes */${total}` });
-        res.end();
-        return;
-      }
-      res.writeHead(206, {
-        ...baseHeaders,
-        'content-range': `bytes ${start}-${end}/${total}`,
-        'content-length': String(end - start + 1),
-      });
-      if (method === 'HEAD') {
-        res.end();
-        return;
-      }
-      const stream = fs.createReadStream(filePath, { start, end });
-      stream.on('error', () => {
-        try {
-          res.destroy();
-        } catch {
-          /* ignore */
-        }
-      });
-      stream.pipe(res);
+    resolved = path.resolve(filePath);
+    const inputStat = fs.statSync(resolved);
+    if (!inputStat.isFile()) {
+      sendText(res, 404, 'Not found');
       return;
     }
-  }
-  res.writeHead(200, { ...baseHeaders, 'content-length': String(total) });
-  if (method === 'HEAD') {
-    res.end();
-    return;
-  }
-  const stream = fs.createReadStream(filePath);
-  stream.on('error', () => {
+    let servedPath = resolved;
     try {
-      res.destroy();
-    } catch {
-      /* ignore */
+      servedPath = await ensureMobileCompatibleMp4(resolved, inputStat);
+      stat = servedPath === resolved ? inputStat : fs.statSync(servedPath);
+    } catch (error) {
+      console.error(
+        `[mobile-lan-proxy] prepare media failed for ${resolved}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      servedPath = resolved;
+      stat = inputStat;
     }
-  });
-  stream.pipe(res);
+    if (res.writableEnded || res.destroyed) return;
+    const total = stat.size;
+    const type = MIME_TYPES[path.extname(resolved).toLowerCase()] || 'application/octet-stream';
+    const baseHeaders = {
+      'content-type': type,
+      'accept-ranges': 'bytes',
+      'cache-control': 'no-cache',
+      'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(path.basename(resolved))}`,
+      'x-content-type-options': 'nosniff',
+    };
+    const method = String(req.method || 'GET').toUpperCase();
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
+      if (match) {
+        let start;
+        let end;
+        if (match[1] === '' && match[2] !== '') {
+          const suffix = Number(match[2]);
+          start = Math.max(0, total - suffix);
+          end = total - 1;
+        } else {
+          start = Number(match[1]);
+          end = match[2] === '' ? total - 1 : Math.min(total - 1, Number(match[2]));
+        }
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= total) {
+          res.writeHead(416, { ...baseHeaders, 'content-range': `bytes */${total}` });
+          res.end();
+          return;
+        }
+        res.writeHead(206, {
+          ...baseHeaders,
+          'content-range': `bytes ${start}-${end}/${total}`,
+          'content-length': String(end - start + 1),
+        });
+        if (method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const stream = fs.createReadStream(servedPath, { start, end });
+        stream.on('error', () => {
+          try {
+            res.destroy();
+          } catch {
+            /* ignore */
+          }
+        });
+        stream.pipe(res);
+        return;
+      }
+    }
+    res.writeHead(200, { ...baseHeaders, 'content-length': String(total) });
+    if (method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const stream = fs.createReadStream(servedPath);
+    stream.on('error', () => {
+      try {
+        res.destroy();
+      } catch {
+        /* ignore */
+      }
+    });
+    stream.pipe(res);
+  } catch {
+    if (!res.headersSent) sendText(res, 404, 'Not found');
+    else {
+      try {
+        res.destroy();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 export function tryHandleFileRequest(req, res, config, mapping) {
@@ -258,7 +455,19 @@ export function tryHandleFileRequest(req, res, config, mapping) {
     if (candidate !== root && !candidate.startsWith(`${root}${path.sep}`)) continue;
     try {
       if (fs.statSync(candidate).isFile()) {
-        serveLocalFile(req, res, candidate);
+        void serveLocalFile(req, res, candidate).catch((error) => {
+          console.error(
+            `[mobile-lan-proxy] serve ${candidate} failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          if (!res.headersSent) sendText(res, 500, 'Internal error');
+          else {
+            try {
+              res.destroy();
+            } catch {
+              /* ignore */
+            }
+          }
+        });
         return true;
       }
     } catch {

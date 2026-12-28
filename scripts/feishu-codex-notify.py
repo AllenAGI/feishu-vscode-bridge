@@ -64,6 +64,35 @@ def find_cwd_by_thread(thread_id: str) -> str:
     return ""
 
 
+def transcript_source(path: str) -> str:
+    """Client origin from Codex `session_meta` (codex_vscode/vscode vs codex-tui/cli)."""
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            head = fh.read(128 * 1024)
+    except OSError:
+        return ""
+    for line in head.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if rec.get("type") != "session_meta":
+            continue
+        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+        origin = str(payload.get("originator") or "").strip().lower()
+        src = str(payload.get("source") or "").strip().lower()
+        if src == "vscode" or "vscode" in origin:
+            return "vscode"
+        if src in ("cli", "exec", "terminal") or "cli" in origin or "tui" in origin or "exec" in origin:
+            return "terminal"
+    return ""
+
+
 def text_from_content(content) -> str:
     if isinstance(content, str):
         return content.strip()
@@ -194,11 +223,13 @@ def main() -> int:
             pass
     task_summary = task_summary or "（未读取到任务内容）"
     folder = os.path.basename(cwd.rstrip("/")) or cwd
+    source = "vscode" if transcript_source(transcript) == "vscode" else "terminal"
     session_title = f" · 会话 {thread_id[:8]}" if thread_id else ""
     session_line = f"**会话**：`{thread_id}`" if thread_id else "**会话**：（未知）"
-    title = f"Codex 完成（终端） · {folder}{session_title}"
+    title = f"Codex 完成{'' if source == 'vscode' else '（终端）'} · {folder}{session_title}"
+    source_text = "VS Code" if source == "vscode" else "终端 · Codex CLI"
     body = (
-        f"**来源**：终端 · Codex CLI\n\n"
+        f"**来源**：{source_text}\n\n"
         f"**工作区**：`{cwd}`\n\n"
         f"{session_line}\n\n"
         f"**任务概述**：{task_summary}\n\n"
@@ -214,7 +245,7 @@ def main() -> int:
         "workspace": cwd,
         "sessionId": thread_id,
         "agent": "codex",
-        "source": "terminal",
+        "source": source,
         "taskSummary": task_summary,
         "turnKey": turn_key,
     }
@@ -239,7 +270,7 @@ def main() -> int:
         "--agent",
         "codex",
         "--source",
-        "terminal",
+        source,
         "--task-summary",
         task_summary,
         "--turn-key",

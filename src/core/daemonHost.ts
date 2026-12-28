@@ -67,7 +67,7 @@ export function normalizeBridgeSettings(raw: unknown): BridgeSettings {
     allowedOpenIds: strArray(r.allowedOpenIds),
     defaultReceiveId: String(r.defaultReceiveId ?? '').trim(),
     defaultReceiveIdType: idType,
-    agent: ['claude', 'codex', 'custom'].includes(r.agent) ? r.agent : 'claude',
+    agent: ['claude', 'codex', 'antigravity', 'custom'].includes(r.agent) ? r.agent : 'claude',
     customCommand: String(r.customCommand ?? DEFAULT_SETTINGS.customCommand) || DEFAULT_SETTINGS.customCommand,
     customArgs: Array.isArray(r.customArgs) ? r.customArgs.map(String) : DEFAULT_SETTINGS.customArgs,
     maxConcurrentTasks: Math.round(num(r.maxConcurrentTasks, DEFAULT_SETTINGS.maxConcurrentTasks, 1, 8)),

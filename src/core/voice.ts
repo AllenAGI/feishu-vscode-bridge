@@ -36,6 +36,13 @@ export function normalizeVoiceCommand(raw: string): string {
   if (/^(help|帮助|怎么用|命令|有什么命令)$/.test(compact)) return '/help';
   if (/^(status|状态|现在什么状态|连接状态)$/.test(compact)) return '/status';
   if (
+    /^(quota|额度|剩余额度|查额度|查看额度|看看额度|还有多少额度|额度还有多少|额度查询|余量|各agent额度|agent额度|用量|使用量)$/.test(
+      compact,
+    )
+  ) {
+    return '/quota';
+  }
+  if (
     /^(new|newsession|新会话|新对话|开新会话|开启新会话|新建会话|新建对话|重开会话|重置会话|清除会话|清空会话|清除上下文|重置上下文)$/.test(
       compact,
     ) ||
@@ -53,8 +60,8 @@ export function normalizeVoiceCommand(raw: string): string {
   if (/^(开启|打开|开)(本群|群)?通知$/.test(compact)) return '/notify on';
 
   // Agent switch: "切换Agent到Codex", "把agent切换到 Claude Code", "Agent切了Codex",
-  // "切换到 codex", "换成 claude", "用 codex cli", or a bare agent name.
-  const agentMatch = /^(.*?)(claude(?:code|cli)?|codex(?:cli)?|custom|克劳德|自定义)$/.exec(compact);
+  // "切换到 codex", "换成 claude", "用 codex cli", "切换到 antigravity", or a bare agent name.
+  const agentMatch = /^(.*?)(claude(?:code|cli)?|codex(?:cli)?|antigravity(?:-cli)?|custom|克劳德|自定义)$/.exec(compact);
   if (agentMatch) {
     const before = agentMatch[1];
     const targetRaw = agentMatch[2];
@@ -63,7 +70,9 @@ export function normalizeVoiceCommand(raw: string): string {
         ? 'custom'
         : targetRaw.startsWith('claude') || targetRaw === '克劳德'
           ? 'claude'
-          : 'codex';
+          : targetRaw.startsWith('antigravity')
+            ? 'antigravity'
+            : 'codex';
     if (
       before.length <= 20 &&
       (before === '' || /(切换|切成|切到|切|换成|换到|换|改成|改到|改|用|使用|设置|设为|变成|变|启用|选择|选)/.test(before))

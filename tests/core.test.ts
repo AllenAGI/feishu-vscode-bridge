@@ -13,7 +13,7 @@ import {
   parseAntigravityHubCmdline,
   pickAntigravityHubsForWorkspace,
 } from '../src/core/antigravityDelivery.ts';
-import { sanitizeFeishuMarkdown } from '../src/core/cards.ts';
+import { askCard, feishuMarkdownElements, notifyCard, sanitizeFeishuMarkdown, taskCard, textCard } from '../src/core/cards.ts';
 import { BRIDGE_VERSION, Bridge } from '../src/core/bridge.ts';
 import { MockTransport } from '../src/core/mockTransport.ts';
 import {
@@ -22,10 +22,13 @@ import {
   findCodexSession,
   listClaudeSessions,
   listCodexSessions,
+  resolveSessionTitle,
   sourceLabel,
 } from '../src/core/localSessions.ts';
 import { listWindows } from '../src/core/registry.ts';
+import { extractClaudeAssistantTexts, extractCodexAssistantTexts, readNewTranscriptItems } from '../src/core/replyWatcher.ts';
 import { resolveSessionAlias } from '../src/core/sessionAliases.ts';
+import { buildQuotaReport } from '../src/core/quota.ts';
 import { loadExtraWorkspaces } from '../src/core/workspaces.ts';
 import { execOnWindow } from '../src/core/remoteExec.ts';
 import { TaskManager } from '../src/core/taskManager.ts';
@@ -118,6 +121,10 @@ function appendElements(card: any): string {
     if (el.tag === 'markdown') parts.push(String(el.content ?? ''));
     else if (el.tag === 'note') parts.push(...(el.elements ?? []).map((e: any) => String(e.content ?? '')));
     else if (el.tag === 'action') parts.push(...(el.actions ?? []).map((a: any) => String(a.text?.content ?? '')));
+    else if (el.tag === 'table') {
+      parts.push(...(el.columns ?? []).map((c: any) => String(c.display_name ?? '')));
+      for (const row of el.rows ?? []) parts.push(Object.values(row).join(' · '));
+    }
   }
   return parts.join('\n');
 }
@@ -338,6 +345,10 @@ async function startBridge(
     transcribeAudio?: (audio: Buffer) => Promise<string>;
     extraWorkspaces?: Array<{ name: string; path: string; virtual?: boolean }>;
     deliverClaudeChat?: (request: QuotedDeliveryRequest) => Promise<QuotedDeliveryResult>;
+    quotaProvider?: () => Promise<{ data?: any; error?: string }>;
+    sessionTitleProvider?: (input: { sessionId: string; workspace?: string; agent?: string }) => string | undefined;
+    userHomeDir?: string;
+    replyWatchPollMs?: number;
   } = {},
 ) {
   const home = tempDir('fb-home-');
@@ -348,11 +359,15 @@ async function startBridge(
   const workspaces = [{ name: 'demo', path: ws }, ...(extra.extraWorkspaces ?? [])];
   const bridge = new Bridge({
     homeDir: home,
+    userHomeDir: extra.userHomeDir ?? home,
     getSettings: () => settings,
     getWorkspaces: () => workspaces,
     log: () => undefined,
     transcribeAudio: extra.transcribeAudio,
+    quotaProvider: extra.quotaProvider,
+    sessionTitleProvider: extra.sessionTitleProvider,
     deliverClaudeChat: extra.deliverClaudeChat,
+    replyWatchPollMs: extra.replyWatchPollMs,
   });
   cleanups.push(() => bridge.dispose());
   await bridge.start();
@@ -1069,10 +1084,183 @@ test('local codex sessions: lists recent Codex sessions with index titles and so
   assert.equal(listCodexSessions(ws, { codexRoot, exclude: [idA] }).length, 1);
 });
 
+test('session titles: resolves Claude ai-title (latest), first-prompt fallback, Codex thread_name and Antigravity title', () => {
+  const home = tempDir('fb-title-home-');
+  const ws = tempDir('fb-title-ws-');
+  const projectsRoot = path.join(home, '.claude', 'projects');
+  const projectDir = claudeProjectDir(ws, projectsRoot);
+  fs.mkdirSync(projectDir, { recursive: true });
+  const claudeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const transcript = path.join(projectDir, `${claudeId}.jsonl`);
+  fs.writeFileSync(
+    transcript,
+    [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: '帮我把飞书消息加上主标题' } }),
+      JSON.stringify({ type: 'ai-title', aiTitle: '旧标题', sessionId: claudeId }),
+      JSON.stringify({ type: 'ai-title', aiTitle: '会话消息主标题', sessionId: claudeId }),
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '好的' }] } }),
+    ].join('\n') + '\n',
+  );
+  assert.equal(
+    resolveSessionTitle({ sessionId: claudeId, workspace: ws, agent: 'claude', projectsRoot, homeDir: home }),
+    '会话消息主标题',
+  );
+  // Workspace mismatch still finds the transcript under projectsRoot.
+  assert.equal(
+    resolveSessionTitle({ sessionId: claudeId, workspace: '/some/other/cwd', agent: 'claude', projectsRoot, homeDir: home }),
+    '会话消息主标题',
+  );
+
+  // No ai-title yet -> fall back to the first real user prompt.
+  const claudeNoTitle = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  fs.writeFileSync(
+    path.join(projectDir, `${claudeNoTitle}.jsonl`),
+    [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: '<ide_opened_file>x</ide_opened_file>' } }),
+      JSON.stringify({ type: 'user', message: { role: 'user', content: '排查登录超时' } }),
+    ].join('\n') + '\n',
+  );
+  assert.equal(
+    resolveSessionTitle({ sessionId: claudeNoTitle, workspace: ws, agent: 'claude', projectsRoot, homeDir: home }),
+    '排查登录超时',
+  );
+
+  // Codex thread_name from session_index.jsonl.
+  const codexRoot = path.join(home, '.codex');
+  fs.mkdirSync(codexRoot, { recursive: true });
+  const codexId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  fs.writeFileSync(
+    path.join(codexRoot, 'session_index.jsonl'),
+    JSON.stringify({ id: codexId, thread_name: '审查自研闭环剩余问题', updated_at: '2026-12-27T07:05:55Z' }) + '\n',
+  );
+  assert.equal(
+    resolveSessionTitle({ sessionId: codexId, workspace: ws, agent: 'codex', codexRoot, homeDir: home }),
+    '审查自研闭环剩余问题',
+  );
+
+  // Antigravity annotation pbtxt title.
+  const agRoot = path.join(home, '.gemini', 'antigravity');
+  fs.mkdirSync(path.join(agRoot, 'annotations'), { recursive: true });
+  const agId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  fs.writeFileSync(
+    path.join(agRoot, 'annotations', `${agId}.pbtxt`),
+    'title:"初始化 Antigravity 会话"  plan_execute:true\n',
+  );
+  assert.equal(
+    resolveSessionTitle({ sessionId: agId, workspace: ws, agent: 'antigravity', antigravityRoots: [agRoot], homeDir: home }),
+    '初始化 Antigravity 会话',
+  );
+  // Unknown session -> undefined, cards stay unchanged.
+  assert.equal(resolveSessionTitle({ sessionId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', homeDir: home }), undefined);
+});
+
+test('cards: session main title is shown in the header and before session/task lines', () => {
+  const task = {
+    id: 7,
+    prompt: '修复飞书卡片标题',
+    workspace: '/tmp/demo',
+    workspaceName: 'demo',
+    agent: 'claude',
+    status: 'succeeded',
+    createdAt: Date.now() - 2000,
+    startedAt: Date.now() - 1500,
+    endedAt: Date.now(),
+    result: '完成',
+    logFile: '/tmp/demo.log',
+    source: 'feishu',
+    sessionId: '12345678-1234-1234-1234-1234567890ab',
+    sessionMode: 'new',
+  } as any;
+  const card = taskCard(task, { sessionTitle: '会话消息主标题' });
+  assert.match((card as any).header.title.content, /^【会话消息主标题】✅/);
+  assert.match(cardText(card), /\*\*主标题\*\*：会话消息主标题\n+\*\*会话\*\*/);
+
+  const log = taskCard(task, { logView: true, logText: 'line', sessionTitle: '会话消息主标题' });
+  assert.match((log as any).header.title.content, /^【会话消息主标题】📜/);
+  assert.match(cardText(log), /\*\*主标题\*\*：会话消息主标题\n+\*\*会话\*\*/);
+
+  const notify = notifyCard({
+    title: 'Claude Code 完成 · demo',
+    body: '**来源**：VS Code\n\n**会话**：`12345678`\n\n**任务概述**：修复标题\n\n完成',
+    level: 'success',
+    taskSummary: '修复标题',
+    sessionId: '12345678-1234-1234-1234-1234567890ab',
+    sessionTitle: '会话消息主标题',
+  });
+  assert.match((notify as any).header.title.content, /^【会话消息主标题】✅ Claude Code 完成/);
+  const notifyText = cardText(notify);
+  assert.match(notifyText, /^【会话消息主标题】/);
+  assert.match(notifyText, /\*\*主标题\*\*：会话消息主标题\n\n\*\*来源\*\*/);
+  assert.equal((notifyText.match(/\*\*主标题\*\*/g) ?? []).length, 1);
+
+  // Body already carrying a main-title line is not duplicated.
+  const already = notifyCard({
+    title: '已有主标题',
+    body: '**主标题**：已有的标题\n\n**任务概述**：任务\n\n结果',
+    sessionId: '12345678',
+    sessionTitle: '会话消息主标题',
+  });
+  assert.equal((cardText(already).match(/\*\*主标题\*\*/g) ?? []).length, 1);
+  assert.doesNotMatch(cardText(already), /\*\*主标题\*\*：会话消息主标题/);
+
+  const ask = askCard({
+    id: 'ask_1',
+    question: '是否继续？',
+    options: [{ id: 'a', label: '继续' }, { id: 'b', label: '停止' }],
+    status: 'pending',
+    sessionId: '12345678-1234-1234-1234-1234567890ab',
+    sessionTitle: '会话消息主标题',
+  });
+  assert.match((ask as any).header.title.content, /^【会话消息主标题】❓/);
+  assert.match(cardText(ask), /\*\*主标题\*\*：会话消息主标题\n+\*\*会话\*\*/);
+
+  const text = textCard('💻 已投递到 VS Code Claude 聊天', '正文', 'green', '会话消息主标题');
+  assert.match((text as any).header.title.content, /^【会话消息主标题】💻/);
+  assert.match(cardText(text), /\*\*主标题\*\*：会话消息主标题\n\n正文/);
+});
+
+test('bridge: task and notify cards use the session main title resolved from the agent session', async () => {
+  const { bridge, mock, ws } = await startBridge(
+    { agent: 'claude' },
+    {
+      sessionTitleProvider: ({ sessionId }) =>
+        sessionId.includes('sess-') || sessionId.includes('task-title') ? '飞书卡片主标题' : undefined,
+    },
+  );
+  const notify = await bridge.notify({
+    title: 'Claude Code 完成 · demo',
+    body: '**来源**：VS Code\n\n**任务概述**：修复标题\n\n完成',
+    level: 'success',
+    workspace: ws,
+    agent: 'claude',
+    sessionId: 'task-title-1234',
+    taskSummary: '修复标题',
+  });
+  const notifyCardData = mock.records.find((r) => r.messageId === notify.messageId)!.card as any;
+  assert.match(notifyCardData.header.title.content, /^【飞书卡片主标题】✅ Claude Code 完成/);
+  const notifyBody = cardText(notifyCardData);
+  assert.match(notifyBody, /\*\*主标题\*\*：飞书卡片主标题/);
+  assert.ok(notifyBody.indexOf('**主标题**') < notifyBody.indexOf('**任务概述**'));
+
+  const task = bridge.dispatchLocalTask('带主标题的任务', { workspace: ws, source: 'vscode', agent: 'claude' } as any);
+  await waitFor(() => bridge.tasks.getTask(task.id)?.status === 'succeeded', 10000, 'titled task finished');
+  const fresh = bridge.tasks.getTask(task.id)!;
+  const taskRecord = [...mock.records]
+    .reverse()
+    .find((r) => r.kind === 'patch' && cardText(r.card).includes('带主标题的任务'));
+  assert.ok(taskRecord, 'final task card patch');
+  const taskCardData = taskRecord!.card as any;
+  assert.match(taskCardData.header.title.content, /^【飞书卡片主标题】/);
+  assert.match(cardText(taskCardData), /\*\*主标题\*\*：飞书卡片主标题\n+\*\*会话\*\*/);
+  assert.ok(fresh.sessionId);
+  await bridge.dispose();
+});
+
 test('voice command normalization maps short spoken commands and passes tasks through', () => {
   assert.equal(normalizeVoiceCommand('切换到 codex'), '/agent codex');
   assert.equal(normalizeVoiceCommand('换成 claude'), '/agent claude');
   assert.equal(normalizeVoiceCommand('用 codex cli'), '/agent codex');
+  assert.equal(normalizeVoiceCommand('切换到 antigravity'), '/agent antigravity');
   assert.equal(normalizeVoiceCommand('切换到 sample studio 工作区'), '/ws samplestudio');
   assert.equal(normalizeVoiceCommand('切换Agent到Codex'), '/agent codex');
   assert.equal(normalizeVoiceCommand('Agent切了Codex'), '/agent codex');
@@ -1175,6 +1363,7 @@ test('bridge: quick switch panel buttons and bare-name / natural-language switch
   assert.match(cardText(panel), /快捷切换/);
   assert.match(cardText(panel), /✅ custom/);
   assert.match(cardText(panel), /✅ demo/);
+  assert.match(cardText(panel), /antigravity/);
 
   // One-tap agent button patches the panel in place and switches the chat agent.
   const resp = await mock.injectAction({
@@ -1186,6 +1375,22 @@ test('bridge: quick switch panel buttons and bare-name / natural-language switch
   assert.match(String(resp.toast?.content), /codex/);
   assert.match(cardText(resp.card!.data), /✅ codex/);
   assert.equal(bridge.chatAgent.get('oc_chat'), 'codex');
+
+  // Antigravity is selectable from the panel too.
+  const agResp = await mock.injectAction({
+    operatorOpenId: 'ou_owner',
+    chatId: 'oc_chat',
+    value: { act: 'panel', kind: 'agent', value: 'antigravity', scopeId: 'oc_chat' },
+  });
+  assert.equal(agResp.toast?.type, 'success');
+  assert.match(String(agResp.toast?.content), /antigravity/);
+  assert.match(cardText(agResp.card!.data), /✅ antigravity/);
+  assert.equal(bridge.chatAgent.get('oc_chat'), 'antigravity');
+  await mock.injectAction({
+    operatorOpenId: 'ou_owner',
+    chatId: 'oc_chat',
+    value: { act: 'panel', kind: 'agent', value: 'codex', scopeId: 'oc_chat' },
+  });
 
   // New-session button clears the remembered session and refreshes the panel.
   bridge.tasks.setSessionId('oc_chat', ws, 'codex', 'sess-12345678');
@@ -1840,6 +2045,264 @@ test('bridge: quoted VS Code Claude notification is delivered into the VS Code c
   await bridge.dispose();
 });
 
+test('replyWatcher: incremental JSONL reading and Claude/Codex assistant text extraction', () => {
+  const dir = tempDir('fb-reply-watch-');
+  const file = path.join(dir, 'session.jsonl');
+  const oldLine = JSON.stringify({
+    type: 'assistant',
+    uuid: 'old-1',
+    timestamp: '2026-12-28T00:00:00.000Z',
+    message: { role: 'assistant', content: [{ type: 'text', text: '旧的回复' }] },
+  });
+  fs.writeFileSync(file, `${oldLine}\n`);
+  const baseline = fs.statSync(file).size;
+  assert.equal(readNewTranscriptItems(file, baseline).items.length, 0);
+
+  const a1 = JSON.stringify({
+    type: 'assistant',
+    uuid: 'a-1',
+    timestamp: '2026-12-28T10:00:00.000Z',
+    message: { role: 'assistant', content: [{ type: 'text', text: '第一段中间回复' }] },
+  });
+  const a2 = JSON.stringify({
+    type: 'assistant',
+    uuid: 'a-2',
+    timestamp: '2026-12-28T10:01:00.000Z',
+    message: { role: 'assistant', content: [{ type: 'text', text: '第二段中间回复' }] },
+  });
+  const partial = '{"type":"assistant","uuid":"a-3"';
+  fs.appendFileSync(file, `${a1}\n${a2}\n${partial}`);
+  const chunk1 = readNewTranscriptItems(file, baseline);
+  assert.deepEqual(
+    extractClaudeAssistantTexts(chunk1.items).map((item) => item.text),
+    ['第一段中间回复', '第二段中间回复'],
+  );
+  assert.equal(readNewTranscriptItems(file, chunk1.nextOffset).items.length, 0, 'partial line waits for completion');
+
+  fs.appendFileSync(
+    file,
+    ',"timestamp":"2026-12-28T10:02:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"第三段"}]}}\n',
+  );
+  const chunk2 = readNewTranscriptItems(file, chunk1.nextOffset);
+  assert.deepEqual(extractClaudeAssistantTexts(chunk2.items).map((item) => item.text), ['第三段']);
+
+  // Older transcript records are skipped when a late-resolved transcript is scanned from the start.
+  assert.deepEqual(
+    extractClaudeAssistantTexts(
+      [
+        JSON.parse(oldLine),
+        JSON.parse(a1),
+      ],
+      Date.parse('2026-12-28T09:59:00.000Z'),
+    ).map((item) => item.text),
+    ['第一段中间回复'],
+  );
+
+  const codexItems = [
+    {
+      timestamp: '2026-12-28T10:00:00.000Z',
+      type: 'response_item',
+      payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Codex 中间回复' }] },
+    },
+  ];
+  assert.deepEqual(extractCodexAssistantTexts(codexItems).map((item) => item.text), ['Codex 中间回复']);
+});
+
+test('bridge: quoted VS Code Claude turn pushes intermediate replies to Feishu and stops on completion', async () => {
+  const userHome = tempDir('fb-userhome-reply-');
+  const sessionId = 'a1ef6d56-b583-4dfa-81a9-f5ca3b662f76';
+  const { bridge, mock, ws } = await startBridge(
+    {},
+    {
+      userHomeDir: userHome,
+      replyWatchPollMs: 40,
+      deliverClaudeChat: async () => ({ ok: true, mode: 'panel-input' }),
+    },
+  );
+  const projectDir = claudeProjectDir(ws, path.join(userHome, '.claude', 'projects'));
+  fs.mkdirSync(projectDir, { recursive: true });
+  const transcript = path.join(projectDir, `${sessionId}.jsonl`);
+  fs.writeFileSync(
+    transcript,
+    JSON.stringify({
+      type: 'assistant',
+      uuid: 'old-msg',
+      timestamp: '2026-12-28T09:00:00.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text: '这条旧回复不应推送' }] },
+    }) + '\n',
+  );
+
+  const sent = await bridge.notify({
+    title: 'Claude Code 完成 · demo',
+    body: 'ok',
+    workspace: ws,
+    sessionId,
+    agent: 'claude',
+    source: 'vscode',
+  });
+  assert.ok(sent.messageId);
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('现在进度怎么样？'), quotedMessageId: sent.messageId });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('已投递到 VS Code Claude 聊天')),
+    5000,
+    'delivery ack',
+  );
+
+  const appendAssistant = (uuid: string, text: string, timestamp: string) => {
+    fs.appendFileSync(
+      transcript,
+      JSON.stringify({
+        type: 'assistant',
+        uuid,
+        timestamp,
+        message: { role: 'assistant', content: [{ type: 'text', text }] },
+      }) + '\n',
+    );
+  };
+  appendAssistant('a-1', '还差最后 3 轮，正在跑 cross-19', '2026-12-28T10:00:00.000Z');
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('Claude Code 中间回复') && cardText(r.card).includes('还差最后 3 轮')),
+    5000,
+    'first intermediate reply pushed',
+  );
+  const allText = mock.records.slice(before).map((r) => cardText(r.card)).join('\n');
+  assert.doesNotMatch(allText, /这条旧回复不应推送/);
+
+  appendAssistant('a-2', 'cross-19 已完成，开始 cross-20', '2026-12-28T10:05:00.000Z');
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('cross-19 已完成')),
+    5000,
+    'second intermediate reply pushed',
+  );
+  const secondReplyRecord = mock.records
+    .slice(before)
+    .find((r) => r.kind === 'reply' && cardText(r.card).includes('cross-19 已完成'))!;
+  assert.ok(secondReplyRecord);
+
+  // The Stop hook final summary equals the last intermediate reply: patch that card instead of
+  // sending a duplicate, and stop watching the transcript.
+  const countBeforeStop = mock.records.length;
+  const stopped = await bridge.notify({
+    title: 'Claude Code 完成 · demo',
+    body:
+      `**来源**：VS Code\n\n**工作区**：\`${ws}\`\n\n**会话**：\`${sessionId}\`\n\n` +
+      '**任务概述**：现在进度怎么样？\n\ncross-19 已完成，开始 cross-20',
+    level: 'success',
+    workspace: ws,
+    sessionId,
+    agent: 'claude',
+    source: 'vscode',
+    taskSummary: '现在进度怎么样？',
+    turnKey: `claude|${sessionId}|u-final`,
+  });
+  assert.equal(stopped.updated, true);
+  const afterStop = mock.records.slice(countBeforeStop);
+  assert.ok(
+    afterStop.some((r) => r.kind === 'patch' && r.messageId === secondReplyRecord.messageId && cardText(r.card).includes('完成')),
+    'final completion patches the last intermediate card in place',
+  );
+  assert.ok(
+    !afterStop.some((r) => r.kind === 'send' && cardText(r.card).includes('cross-19 已完成')),
+    'no duplicate completion message for the same assistant text',
+  );
+
+  appendAssistant('a-3', 'turn 结束后不应再推送', '2026-12-28T10:06:00.000Z');
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.ok(
+    !mock.records.slice(countBeforeStop).some((r) => cardText(r.card).includes('turn 结束后不应再推送')),
+    'watcher stopped after Stop hook notification',
+  );
+  await bridge.dispose();
+});
+
+test('bridge: slow Feishu send and repeated transcript text never double-push intermediate replies', async () => {
+  const userHome = tempDir('fb-userhome-dedupe-');
+  const sessionId = 'b2ef6d56-b583-4dfa-81a9-f5ca3b662f77';
+  const { bridge, mock, ws } = await startBridge(
+    {},
+    {
+      userHomeDir: userHome,
+      replyWatchPollMs: 25,
+      deliverClaudeChat: async () => ({ ok: true, mode: 'panel-input' }),
+    },
+  );
+  const projectDir = claudeProjectDir(ws, path.join(userHome, '.claude', 'projects'));
+  fs.mkdirSync(projectDir, { recursive: true });
+  const transcript = path.join(projectDir, `${sessionId}.jsonl`);
+  fs.writeFileSync(transcript, '');
+
+  const originalReplyCard = mock.replyCard.bind(mock);
+  mock.replyCard = async (messageId, card, opts) => {
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    return originalReplyCard(messageId, card, opts);
+  };
+
+  const sent = await bridge.notify({
+    title: 'Claude Code 完成 · demo',
+    body: 'ok',
+    workspace: ws,
+    sessionId,
+    agent: 'claude',
+    source: 'vscode',
+  });
+  assert.ok(sent.messageId);
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('进展呢？'), quotedMessageId: sent.messageId });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('已投递到 VS Code Claude 聊天')),
+    5000,
+    'delivery ack',
+  );
+
+  const append = (uuid: string, text: string) =>
+    fs.appendFileSync(
+      transcript,
+      JSON.stringify({
+        type: 'assistant',
+        uuid,
+        timestamp: new Date().toISOString(),
+        message: { role: 'assistant', content: [{ type: 'text', text }] },
+      }) + '\n',
+    );
+  const replyText = '慢发送期间不应重复推送';
+  append('slow-1', replyText);
+  // Several 25ms poll ticks elapse while the 140ms Feishu send is in flight.
+  await waitFor(
+    () => mock.records.slice(before).filter((r) => r.kind === 'reply' && cardText(r.card).includes(replyText)).length >= 1,
+    5000,
+    'slow intermediate reply',
+  );
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  assert.equal(
+    mock.records.slice(before).filter((r) => r.kind === 'reply' && cardText(r.card).includes(replyText)).length,
+    1,
+    'overlapping poll ticks must not send the same reply twice',
+  );
+
+  // Same text repeated with a different transcript key is deduped by content too.
+  append('slow-2', replyText);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(
+    mock.records.slice(before).filter((r) => r.kind === 'reply' && cardText(r.card).includes(replyText)).length,
+    1,
+    'identical assistant text within the dedupe window is only pushed once',
+  );
+  await bridge.dispose();
+});
+
 test('bridge: VS Code delivery failure falls back to a headless quoted follow-up task', async () => {
   const { bridge, mock, ws } = await startBridge(
     {},
@@ -1926,6 +2389,70 @@ test('bridge: quoted terminal Claude card is delivered into the running terminal
       ),
     'ack says the terminal session was resumed',
   );
+  assert.equal(bridge.tasks.tasks.length, 0, 'delivered message must not create a headless task');
+  await bridge.dispose();
+});
+
+test('bridge: quoted VS Code Codex card is delivered to the VS Code Codex chat and old mislabeled cards self-correct', async () => {
+  const calls: QuotedDeliveryRequest[] = [];
+  const { bridge, mock, home, ws } = await startBridge(
+    {},
+    {
+      deliverClaudeChat: async (request) => {
+        calls.push(request);
+        return { ok: true, mode: 'terminal-input' };
+      },
+    },
+  );
+  const sessionId = '01a2b4fc-188a-7cd0-9d21-9f5bb4c13184';
+  const codexDay = path.join(home, '.codex', 'sessions', '2026', '12', '26');
+  fs.mkdirSync(codexDay, { recursive: true });
+  fs.writeFileSync(
+    path.join(codexDay, `rollout-2026-12-26T16-52-29-${sessionId}.jsonl`),
+    JSON.stringify({
+      timestamp: new Date().toISOString(),
+      type: 'session_meta',
+      payload: { id: sessionId, session_id: sessionId, cwd: ws, originator: 'codex_vscode', source: 'vscode' },
+    }) + '\n',
+  );
+  // Older hook recorded this VS Code Codex card as source=terminal.
+  const sent = await bridge.notify({
+    title: `Codex 完成（终端） · demo · 会话 ${sessionId.slice(0, 8)}`,
+    body: 'ok',
+    workspace: ws,
+    sessionId,
+    agent: 'codex',
+    source: 'terminal',
+  });
+  assert.ok(sent.messageId);
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('继续这个'), quotedMessageId: sent.messageId });
+  await waitFor(() => calls.length === 1, 5000, 'VS Code Codex delivery');
+  // Transport still uses source=terminal so older extension builds hit `codex queue --thread`.
+  assert.deepEqual(calls[0], {
+    workspace: ws,
+    sessionId,
+    prompt: '继续这个',
+    agent: 'codex',
+    source: 'terminal',
+  });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes('已投递到 VS Code Codex 聊天')),
+    5000,
+    'VS Code Codex delivery ack',
+  );
+  const ack = mock.records
+    .slice(before)
+    .filter((r) => r.kind === 'reply')
+    .map((r) => cardText(r.card))
+    .join('\n');
+  assert.match(ack, /VS Code Codex 聊天/);
+  assert.doesNotMatch(ack, /终端会话/);
+  const stored = JSON.parse(fs.readFileSync(path.join(home, 'data', 'quoted-contexts.json'), 'utf8')) as any;
+  assert.equal(stored[sent.messageId].source, 'vscode');
   assert.equal(bridge.tasks.tasks.length, 0, 'delivered message must not create a headless task');
   await bridge.dispose();
 });
@@ -2201,6 +2728,151 @@ test('sanitizeFeishuMarkdown: flexible table formats (one-dash separator, no-hea
   assert.equal(sanitizeFeishuMarkdown('a | b just text'), 'a | b just text');
 });
 
+test('feishuMarkdownElements: GFM tables become native card table components with scroll/freeze settings', () => {
+  const elements = feishuMarkdownElements(
+    [
+      '## 结果对比',
+      '',
+      '正文开头',
+      '',
+      '| 算法 | 耗时 | 说明 |',
+      '| --- | ---: | --- |',
+      '| A* | 12ms | **最优** $E = mc^2$ |',
+      '| RRT | 30ms | 采样 \\| 备选 |',
+      '| 第三行 | 40ms | 末尾 |',
+      '',
+      '正文结尾',
+    ].join('\n'),
+  );
+  assert.equal(elements.length, 3);
+  assert.equal((elements[0] as any).tag, 'markdown');
+  assert.match((elements[0] as any).content, /\*\*结果对比\*\*/);
+  assert.match((elements[0] as any).content, /正文开头/);
+  assert.doesNotMatch((elements[0] as any).content, /\| ---/);
+
+  const table = elements[1] as any;
+  assert.equal(table.tag, 'table');
+  assert.equal(table.freeze_first_column, true);
+  assert.equal(table.page_size, 3);
+  assert.equal(table.columns.length, 3);
+  assert.deepEqual(
+    table.columns.map((c: any) => [c.name, c.display_name, c.data_type]),
+    [
+      ['c0', '算法', 'lark_md'],
+      ['c1', '耗时', 'lark_md'],
+      ['c2', '说明', 'lark_md'],
+    ],
+  );
+  for (const col of table.columns) {
+    const m = /^(\d+)px$/.exec(col.width);
+    assert.ok(m, `width is px: ${col.width}`);
+    const px = Number(m[1]);
+    assert.ok(px >= 80 && px <= 600 && Number.isInteger(px));
+  }
+  assert.equal(table.rows.length, 3);
+  assert.equal(table.rows[0].c0, 'A*');
+  assert.equal(table.rows[0].c2, '**最优** `E = mc^2`');
+  assert.equal(table.rows[1].c2, '采样 | 备选');
+
+  assert.equal((elements[2] as any).tag, 'markdown');
+  assert.match((elements[2] as any).content, /正文结尾/);
+});
+
+test('feishuMarkdownElements: pipes inside inline code stay in one cell; stray truncated grid rows become bullets', () => {
+  const elements = feishuMarkdownElements(['| 命令 | 说明 |', '| --- | --- |', '| `a|b` | 管道 |'].join('\n'));
+  const table = elements.find((el: any) => el.tag === 'table') as any;
+  assert.ok(table);
+  assert.equal(table.columns.length, 2);
+  assert.equal(table.rows[0].c0, '`a|b`');
+  assert.equal(table.rows[0].c1, '管道');
+
+  const stray = feishuMarkdownElements('| only | row |');
+  assert.equal(stray.length, 1);
+  assert.match((stray[0] as any).content, /- only · row/);
+});
+
+test('feishuMarkdownElements: wide tables get fixed px widths, frozen first column and a swipe/landscape hint', () => {
+  const header = '| 模块 | 负责人 | 当前进度 | 风险等级 | 交付日期 | 备注说明 |';
+  const sep = '| --- | --- | --- | --- | --- | --- |';
+  const row =
+    '| 飞书桥卡片表格渲染 | 张三 | 已完成原生 table 组件适配 | 低 | 2026-12-31 | 需要支持手机横向拖动查看 |';
+  const elements = feishuMarkdownElements([header, sep, row].join('\n'));
+  const table = elements.find((el: any) => el.tag === 'table') as any;
+  assert.ok(table, 'table element rendered');
+  assert.equal(table.columns.length, 6);
+  assert.equal(table.freeze_first_column, true);
+  const totalWidth = table.columns.reduce((sum: number, col: any) => sum + Number.parseInt(col.width, 10), 0);
+  assert.ok(totalWidth > 480, `wide table total width ${totalWidth}`);
+  const hint = elements.find((el: any) => el.tag === 'markdown' && /左右拖动/.test(el.content)) as any;
+  assert.ok(hint, 'wide table shows swipe hint');
+  assert.match(hint.content, /横屏/);
+});
+
+test('feishuMarkdownElements: fenced code tables stay untouched and >5 tables fall back to bullets', () => {
+  const fenced = feishuMarkdownElements('```\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```');
+  assert.equal(fenced.length, 1);
+  assert.equal((fenced[0] as any).tag, 'markdown');
+  assert.match((fenced[0] as any).content, /\| A \| B \|/);
+
+  const parts: string[] = [];
+  for (let n = 1; n <= 6; n += 1) {
+    parts.push(`表 ${n}：`, '', '| A | B |', '| --- | --- |', `| ${n} | v${n} |`, '');
+  }
+  const elements = feishuMarkdownElements(parts.join('\n'));
+  const tables = elements.filter((el: any) => el.tag === 'table');
+  assert.equal(tables.length, 5);
+  const markdown = elements
+    .filter((el: any) => el.tag === 'markdown')
+    .map((el: any) => el.content)
+    .join('\n');
+  assert.match(markdown, /- \*\*A\*\*：6 · \*\*B\*\*：v6/);
+});
+
+test('feishuMarkdownElements: very long tables are row-capped with a visible note instead of blowing the card limit', () => {
+  const rows = Array.from({ length: 400 }, (_v, i) => `| 第${i + 1}行 | ${'较长的单元格内容'.repeat(4)} | 说明 ${i + 1} |`);
+  const elements = feishuMarkdownElements(['| 序号 | 内容 | 备注 |', '| --- | --- | --- |', ...rows].join('\n'));
+  const table = elements.find((el: any) => el.tag === 'table') as any;
+  assert.ok(table);
+  assert.ok(table.rows.length >= 1 && table.rows.length < 400);
+  assert.ok(table.page_size >= 1 && table.page_size <= 10);
+  assert.ok(byteLength(JSON.stringify(table)) <= 12000, 'table JSON stays within card budget');
+  const markdown = elements
+    .filter((el: any) => el.tag === 'markdown')
+    .map((el: any) => el.content)
+    .join('\n');
+  assert.match(markdown, /表格共 400 行，卡片展示前 \d+ 行/);
+});
+
+test('cards: taskCard / notifyCard / textCard render pipe tables as native table elements', () => {
+  const md = ['| 项目 | 状态 |', '| --- | --- |', '| 表格渲染 | 已完成 |'].join('\n');
+  const task = {
+    id: 7,
+    prompt: '对比结果',
+    workspace: '/tmp/ws',
+    workspaceName: 'ws',
+    agent: 'claude',
+    status: 'succeeded' as const,
+    createdAt: Date.now() - 1000,
+    startedAt: Date.now() - 900,
+    endedAt: Date.now(),
+    result: `## 结果\n\n${md}`,
+    logFile: '/tmp/task.log',
+    source: 'feishu' as const,
+  };
+  const taskElements = (taskCard(task) as any).elements;
+  const taskTable = taskElements.find((el: any) => el.tag === 'table');
+  assert.ok(taskTable, 'task card contains native table');
+  assert.equal(taskTable.rows[0].c0, '表格渲染');
+  const taskMarkdown = taskElements.filter((el: any) => el.tag === 'markdown').map((el: any) => el.content).join('\n');
+  assert.doesNotMatch(taskMarkdown, /\*\*项目\*\*：表格渲染/);
+
+  const notifyElements = (notifyCard({ title: '通知', body: md, level: 'info' }) as any).elements;
+  assert.ok(notifyElements.some((el: any) => el.tag === 'table'));
+
+  const textElements = (textCard('文本卡片', md) as any).elements;
+  assert.ok(textElements.some((el: any) => el.tag === 'table'));
+});
+
 test('mobileLinks: rewrite loopback URLs using LAN host + port map, preserving markdown and unknown ports', () => {
   const cfg = { host: '192.168.1.5', ports: { '3978': 13978, '8080': 18080, '8787': 18787 } };
   assert.equal(
@@ -2404,7 +3076,7 @@ test('bridge: group notifications default on (auto-subscribe) and /notify off/on
   await bridge.dispose();
 });
 
-test('bridge: a message sent while the chat task is running becomes a side question', async () => {
+test('bridge: a new message while the chat task is running queues by default', async () => {
   const { bridge, mock } = await startBridge({ maxConcurrentTasks: 1 });
   await mock.injectMessage(incoming('LONG 后台任务'));
   await waitFor(() => bridge.tasks.latestTask()?.status === 'running', 5000, 'main task running');
@@ -2412,28 +3084,109 @@ test('bridge: a message sent while the chat task is running becomes a side quest
   assert.equal(bridge.tasks.tasks.length, 1);
 
   const before = mock.records.length;
-  await mock.injectMessage(incoming('现在做到哪一步了？'));
+  await mock.injectMessage(incoming('接着做下一步'));
+  await waitFor(() => bridge.tasks.tasks.length === 2, 5000, 'follow-up task enqueued');
+  const follow = bridge.tasks.tasks[1];
+  assert.equal(follow.prompt, '接着做下一步');
+  assert.equal(follow.status, 'queued');
+  assert.equal(follow.workspace, main.workspace);
+  assert.equal(follow.scopeId, main.scopeId);
+  assert.equal(bridge.tasks.getTask(main.id)?.status, 'running', 'main task keeps running');
+  assert.equal(bridge.tasks.counts().queued, 1, 'ordinary message queues behind the running task');
+  assert.ok(
+    !mock.records
+      .slice(before)
+      .some((r) => cardText(r.card).includes('Side question')),
+    'ordinary running-task message must not become a side question',
+  );
+
+  await bridge.dispose();
+});
+
+test('bridge: explicit /btw or btw triggers a side question without queueing', async () => {
+  const { bridge, mock } = await startBridge({ maxConcurrentTasks: 1 });
+  await mock.injectMessage(incoming('LONG 后台任务'));
+  await waitFor(() => bridge.tasks.latestTask()?.status === 'running', 5000, 'main task running');
+  const main = bridge.tasks.latestTask()!;
+  assert.equal(bridge.tasks.tasks.length, 1);
+
+  let before = mock.records.length;
+  await mock.injectMessage(incoming('/btw 现在做到哪一步了？'));
   await waitFor(
     () =>
       mock.records
         .slice(before)
         .some((r) => r.kind === 'patch' && cardText(r.card).includes('Side question 回答') && cardText(r.card).includes('现在做到哪一步了？')),
     8000,
-    'side question answer card',
+    'slash btw answer card',
   );
-  // The ack card was sent immediately as a reply, then patched with the answer.
   assert.ok(
     mock.records
       .slice(before)
       .some((r) => r.kind === 'reply' && cardText(r.card).includes(`Side question · 任务 #${main.id} 继续运行`)),
     'side question ack reply',
   );
+
+  before = mock.records.length;
+  await mock.injectMessage(incoming('btw：还有别的风险吗？'));
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'patch' && cardText(r.card).includes('Side question 回答') && cardText(r.card).includes('还有别的风险吗？')),
+    8000,
+    'btw prefix answer card',
+  );
+
   assert.equal(bridge.tasks.getTask(main.id)?.status, 'running', 'main task keeps running');
   assert.equal(bridge.tasks.tasks.length, 1, 'side question does not enqueue a task');
   assert.equal(bridge.tasks.counts().queued, 0, 'side question does not queue behind the main task');
 
   bridge.stopTask(main.id);
   await waitFor(() => bridge.tasks.getTask(main.id)?.status === 'stopped', 5000, 'main task stopped after check');
+  await bridge.dispose();
+});
+
+test('bridge: progress question while a task is running becomes Side chat and returns progress to Feishu', async () => {
+  const { bridge, mock } = await startBridge({ maxConcurrentTasks: 1 });
+  await mock.injectMessage(incoming('LONG 后台任务'));
+  await waitFor(() => bridge.tasks.latestTask()?.status === 'running', 5000, 'main task running');
+  const main = bridge.tasks.latestTask()!;
+  await waitFor(() => Boolean(bridge.tasks.getTask(main.id)?.progress), 5000, 'main task has progress');
+
+  const before = mock.records.length;
+  await mock.injectMessage(incoming('现在进度怎么样了？'));
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes(`Side question · 任务 #${main.id} 继续运行`)),
+    5000,
+    'progress inquiry ack',
+  );
+  const ack = mock.records
+    .slice(before)
+    .find((r) => r.kind === 'reply' && cardText(r.card).includes('Side question · 任务'))!;
+  assert.match(cardText(ack.card), /当前进度/);
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some(
+          (r) =>
+            r.kind === 'patch' &&
+            cardText(r.card).includes('Side question 回答') &&
+            cardText(r.card).includes('现在进度怎么样了？'),
+        ),
+    8000,
+    'progress inquiry answer',
+  );
+  assert.equal(bridge.tasks.tasks.length, 1, 'progress inquiry must not enqueue a task');
+  assert.equal(bridge.tasks.counts().queued, 0, 'progress inquiry must not queue');
+  assert.equal(bridge.tasks.getTask(main.id)?.status, 'running', 'main task keeps running');
+
+  bridge.stopTask(main.id);
+  await waitFor(() => bridge.tasks.getTask(main.id)?.status === 'stopped', 5000, 'main task stopped');
   await bridge.dispose();
 });
 
@@ -3411,6 +4164,88 @@ test('notify hooks: antigravity VS Code hub sessions use source=vscode and stand
   assert.match(cliPayload.body, /终端 · Antigravity CLI/);
 });
 
+test('notify hooks: Codex VS Code transcript origin sends source=vscode and VS Code labels', async () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const script = path.join(here, '..', 'scripts', 'feishu-agent-notify.py');
+  const legacyScript = path.join(here, '..', 'scripts', 'feishu-codex-notify.py');
+  const base = tempDir('fb-codex-origin-');
+  const writeTranscript = (dir: string, name: string, sessionId: string, originator: string, source: string) => {
+    const day = path.join(dir, '.codex', 'sessions', '2026', '12', '26');
+    fs.mkdirSync(day, { recursive: true });
+    const file = path.join(day, name);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        type: 'session_meta',
+        payload: { id: sessionId, session_id: sessionId, cwd: '/workspace/demo-app', originator, source },
+      }) +
+        '\n' +
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          type: 'response_item',
+          payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '检查 VS Code Codex 投递' }] },
+        }) +
+        '\n',
+    );
+    return file;
+  };
+  const runStop = (home: string, transcriptPath: string, sessionId: string) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      const env = { ...process.env, HOME: home, FEISHU_HOOK_DRY_RUN: '1' };
+      delete env.FEISHU_BRIDGE_TASK_ID;
+      delete env.FEISHU_NOTIFY_DEDUP_FILE;
+      const child = execFile('python3', [script, '--agent', 'codex'], { env }, (error, stdout, stderr) =>
+        resolve({ code: error ? Number((error as any).code ?? 1) : 0, stdout, stderr }),
+      );
+      child.stdin?.end(
+        JSON.stringify({
+          hook_event_name: 'Stop',
+          cwd: '/workspace/demo-app',
+          session_id: sessionId,
+          transcript_path: transcriptPath,
+          last_assistant_message: '已处理',
+        }),
+      );
+    });
+  const vsHome = path.join(base, 'vs-home');
+  const vsId = '01a2b4fc-188a-7cd0-9d21-9f5bb4c13184';
+  const vsTranscript = writeTranscript(vsHome, `rollout-2026-12-26T16-52-29-${vsId}.jsonl`, vsId, 'codex_vscode', 'vscode');
+  const vs = await runStop(vsHome, vsTranscript, vsId);
+  assert.equal(vs.code, 0, vs.stderr);
+  const vsPayload = JSON.parse(vs.stdout.trim());
+  assert.equal(vsPayload.source, 'vscode');
+  assert.equal(vsPayload.title, `Codex 完成 · demo-app · 会话 ${vsId.slice(0, 8)}`);
+  assert.match(vsPayload.body, /\*\*来源\*\*：VS Code/);
+  assert.doesNotMatch(vsPayload.title, /终端/);
+
+  const cliHome = path.join(base, 'cli-home');
+  const cliId = '01a2b587-497d-7671-8c68-1e3e83a481a3';
+  const cliTranscript = writeTranscript(cliHome, `rollout-2026-12-26T19-24-32-${cliId}.jsonl`, cliId, 'codex-tui', 'cli');
+  const cli = await runStop(cliHome, cliTranscript, cliId);
+  assert.equal(cli.code, 0, cli.stderr);
+  const cliPayload = JSON.parse(cli.stdout.trim());
+  assert.equal(cliPayload.source, 'terminal');
+  assert.equal(cliPayload.title, `Codex 完成（终端） · demo-app · 会话 ${cliId.slice(0, 8)}`);
+
+  // Legacy `notify` program resolves the same VS Code origin from the thread transcript.
+  const legacy = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+    const env = { ...process.env, HOME: vsHome, FEISHU_HOOK_DRY_RUN: '1' };
+    delete env.FEISHU_BRIDGE_TASK_ID;
+    delete env.FEISHU_NOTIFY_DEDUP_FILE;
+    const child = execFile(
+      'python3',
+      [legacyScript, JSON.stringify({ type: 'agent-turn-complete', 'thread-id': vsId, cwd: '/workspace/demo-app', 'last-assistant-message': '已处理' })],
+      { env },
+      (error, stdout, stderr) => resolve({ code: error ? Number((error as any).code ?? 1) : 0, stdout, stderr }),
+    );
+    child.stdin?.end();
+  });
+  assert.equal(legacy.code, 0, legacy.stderr);
+  const legacyPayload = JSON.parse(legacy.stdout.trim());
+  assert.equal(legacyPayload.source, 'vscode');
+  assert.equal(legacyPayload.title, `Codex 完成 · demo-app · 会话 ${vsId.slice(0, 8)}`);
+});
+
 test('notify hooks: legacy Codex notify and Stop hook dedup the same session/turn', async () => {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const stopScript = path.join(here, '..', 'scripts', 'feishu-agent-notify.py');
@@ -4026,6 +4861,123 @@ test('cli: feishu-bridge ask sends a choice card, blocks for the click and print
   await bridge.dispose();
 });
 
+test('bridge: deferred ask is sent after the task result and answering resumes the session', async () => {
+  const { bridge, mock, ws } = await startBridge({ notifyFinishMinSeconds: 0 });
+  const task = bridge.tasks.enqueue({
+    prompt: 'deferred result task',
+    workspacePath: ws,
+    agent: 'custom',
+    source: 'feishu',
+    chatId: 'oc_chat',
+    scopeId: 'oc_chat',
+  });
+  const askRes = await bridge.ask({
+    question: '是否提交当前改动？',
+    options: ['提交并推送（git commit + git push）', '仅提交（git commit，不 push）', '暂不提交'],
+    workspace: ws,
+    taskId: task.id,
+    agent: 'custom',
+    deferUntilResult: true,
+    timeoutSeconds: 30,
+  });
+  assert.equal(askRes.status, 'deferred');
+  assert.equal(askRes.ask.deferred, true);
+  assert.ok(
+    !mock.records.some((r) => r.kind === 'send' && /是否提交当前改动/.test(cardText(r.card))),
+    'deferred card must not be sent before the task result',
+  );
+  await waitFor(() => bridge.tasks.getTask(task.id)?.status === 'succeeded', 8000, 'deferred task succeeded');
+  await waitFor(
+    () => mock.records.some((r) => r.kind === 'send' && /是否提交当前改动/.test(cardText(r.card))),
+    5000,
+    'deferred ask card sent after result',
+  );
+  const finished = bridge.tasks.getTask(task.id)!;
+  const finalPatchIndex = mock.records.findIndex(
+    (r) =>
+      r.kind === 'patch' &&
+      r.messageId === finished.cardMessageId &&
+      /结果：deferred result task 完成/.test(cardText(r.card)),
+  );
+  const askSendIndex = mock.records.findIndex(
+    (r) => r.kind === 'send' && /是否提交当前改动/.test(cardText(r.card)),
+  );
+  assert.ok(finalPatchIndex >= 0, 'final result card patch recorded');
+  assert.ok(askSendIndex > finalPatchIndex, 'deferred ask card is sent after the final result patch');
+
+  const askRecord = mock.records[askSendIndex];
+  const actions = (askRecord.card as any).elements
+    .filter((e: any) => e.tag === 'action')
+    .flatMap((e: any) => e.actions);
+  const clicked = await mock.injectAction({
+    operatorOpenId: 'ou_owner',
+    messageId: askRecord.messageId,
+    value: actions[0].value,
+  });
+  assert.equal(clicked.toast?.type, 'success');
+  await waitFor(() => bridge.tasks.tasks.length === 2, 3000, 'follow-up task after selecting option');
+  const followup = bridge.tasks.tasks[1];
+  assert.match(followup.prompt, /用户已在飞书选择卡片中选择：「提交并推送（git commit \+ git push）」/);
+  assert.match(followup.prompt, /是否提交当前改动/);
+  assert.equal(followup.workspace, ws);
+  assert.equal(followup.agent, 'custom');
+  assert.equal(followup.chatId, 'oc_chat');
+  assert.equal(followup.resumeSessionId, finished.sessionId);
+  await waitFor(() => bridge.tasks.getTask(followup.id)?.status === 'succeeded', 8000, 'follow-up task done');
+  await bridge.dispose();
+});
+
+test('cli: commit confirmation ask inside a task auto-defers until the result is sent', async () => {
+  const { bridge, mock, home, ws } = await startBridge();
+  const longTask = bridge.tasks.enqueue({
+    prompt: 'LONG cli deferred',
+    workspacePath: ws,
+    agent: 'custom',
+    source: 'feishu',
+    chatId: 'oc_chat',
+    scopeId: 'oc_chat',
+  });
+  await waitFor(() => bridge.tasks.getTask(longTask.id)?.status === 'running', 5000, 'long task running');
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    FEISHU_BRIDGE_HOME: home,
+    FEISHU_BRIDGE_TASK_ID: String(longTask.id),
+  };
+  for (const key of ['CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CODEX_THREAD_ID', 'ANTIGRAVITY_CONVERSATION_ID']) {
+    delete env[key];
+  }
+  const res = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+    execFile(
+      process.execPath,
+      [
+        cliPath,
+        'ask',
+        '是否提交当前改动？',
+        '--option',
+        '提交并推送（git commit + git push）',
+        '--option',
+        '仅提交（git commit，不 push）',
+        '--option',
+        '暂不提交',
+        '--workspace',
+        ws,
+      ],
+      { env: env as NodeJS.ProcessEnv, timeout: 5000 },
+      (error, stdout, stderr) => resolve({ code: error ? Number((error as any).code) || 1 : 0, stdout, stderr }),
+    );
+  });
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /已登记选择卡片 ask_/);
+  assert.match(res.stdout, /将在本条任务结果发送后推送/);
+  assert.ok(
+    !mock.records.some((r) => r.kind === 'send' && /是否提交当前改动/.test(cardText(r.card))),
+    'auto-deferred commit card must not be sent before the result',
+  );
+  bridge.stopTask(longTask.id);
+  await waitFor(() => bridge.tasks.getTask(longTask.id)?.status === 'stopped', 5000, 'long task stopped');
+  await bridge.dispose();
+});
+
 test('ask hook: AskUserQuestion routes options to feishu-bridge ask and returns the chosen option', () => {
   const script = path.join(here, '..', 'scripts', 'feishu-ask-hook.py');
   const binDir = tempDir('fb-ask-bin-');
@@ -4537,5 +5489,245 @@ test('bridge: quoting an old completion card redirects to the new session after 
   await mock.injectMessage({ ...incoming('再补一句'), quotedMessageId: sent.messageId });
   await waitFor(() => calls.length === 2, 5000, 'second delivery to redirected session');
   assert.equal(calls[1].sessionId, newId);
+  await bridge.dispose();
+});
+
+
+test('bridge: quoted session redirect works when bridge data home differs from real user home', async () => {
+  const userHome = tempDir('fb-userhome-');
+  const calls: QuotedDeliveryRequest[] = [];
+  const { bridge, mock, ws } = await startBridge(
+    {},
+    {
+      userHomeDir: userHome,
+      deliverClaudeChat: async (request) => {
+        calls.push(request);
+        return { ok: true, mode: 'terminal-input' };
+      },
+    },
+  );
+  const oldId = '92f5fd04-4f53-4927-aacf-8b9852ad3e35';
+  const newId = '695f09b4-3964-4c8c-b40b-8835898bc7ee';
+  const projectDir = claudeProjectDir(ws, path.join(userHome, '.claude', 'projects'));
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(projectDir, `${newId}.jsonl`),
+    JSON.stringify({
+      type: 'user',
+      sessionId: newId,
+      cwd: ws,
+      timestamp: new Date().toISOString(),
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: `你是接手 claude 工作的 Claude Code 会话。上下文过长自动切换。旧会话完整记录：/tmp/${oldId}.jsonl`,
+          },
+        ],
+      },
+    }) + '\n',
+  );
+  const brainState = path.join(userHome, '.local', 'state', 'agent-brain');
+  fs.mkdirSync(brainState, { recursive: true });
+  fs.writeFileSync(
+    path.join(brainState, 'switch.json'),
+    JSON.stringify({
+      auto_switched: {
+        [`claude|${ws}|${oldId}`]: {
+          agent: 'claude',
+          project: ws,
+          session_id: oldId,
+          at: new Date().toISOString(),
+        },
+      },
+    }),
+  );
+  const sent = await bridge.notify({
+    title: 'Claude Code 完成 · demo',
+    body: 'old result',
+    workspace: ws,
+    sessionId: oldId,
+    agent: 'claude',
+    source: 'terminal',
+  });
+  assert.ok(sent.messageId);
+  await mock.injectMessage({ ...incoming('继续刚才的任务'), quotedMessageId: sent.messageId });
+  await waitFor(() => calls.length === 1, 5000, 'redirected delivery using user home');
+  assert.equal(calls[0].sessionId, newId);
+  const stored = JSON.parse(fs.readFileSync(path.join(bridge.homeDir, 'data', 'quoted-contexts.json'), 'utf8')) as any;
+  assert.equal(stored[sent.messageId].sessionId, newId);
+  assert.equal(stored[sent.messageId].redirectedFrom, oldId);
+  await bridge.dispose();
+});
+
+test('bridge: normal messages refresh stale workspace session mapping to the context-switch successor', async () => {
+  const userHome = tempDir('fb-userhome-msg-');
+  const binDir = tempDir('fb-bin-alias-');
+  const shim = path.join(binDir, 'claude');
+  fs.writeFileSync(
+    shim,
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeAgent)} "$@"\n`,
+    'utf8',
+  );
+  fs.chmodSync(shim, 0o755);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${oldPath}`;
+  cleanups.push(() => {
+    process.env.PATH = oldPath;
+  });
+  const oldId = '92f5fd04-4f53-4927-aacf-8b9852ad3e35';
+  const newId = '695f09b4-3964-4c8c-b40b-8835898bc7ee';
+  const { bridge, mock, ws } = await startBridge({ agent: 'claude' }, { userHomeDir: userHome });
+  const projectDir = claudeProjectDir(ws, path.join(userHome, '.claude', 'projects'));
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(projectDir, `${newId}.jsonl`),
+    JSON.stringify({
+      type: 'user',
+      sessionId: newId,
+      cwd: ws,
+      timestamp: new Date().toISOString(),
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: `你是接手 claude 工作的 Claude Code 会话。上下文过长自动切换。旧会话完整记录：/tmp/${oldId}.jsonl`,
+          },
+        ],
+      },
+    }) + '\n',
+  );
+  const brainState = path.join(userHome, '.local', 'state', 'agent-brain');
+  fs.mkdirSync(brainState, { recursive: true });
+  fs.writeFileSync(
+    path.join(brainState, 'switch.json'),
+    JSON.stringify({
+      auto_switched: {
+        [`claude|${ws}|${oldId}`]: {
+          agent: 'claude',
+          project: ws,
+          session_id: oldId,
+          at: new Date().toISOString(),
+        },
+      },
+    }),
+  );
+  bridge.tasks.setSessionId('oc_chat', ws, 'claude', oldId);
+  await mock.injectMessage(incoming('什么状态了'));
+  await waitFor(() => bridge.tasks.tasks.length === 1, 5000, 'task enqueued');
+  const task = bridge.tasks.tasks[0];
+  assert.equal(task.resumedSessionId, newId);
+  await waitFor(() => ['succeeded', 'failed'].includes(task.status), 10000, 'aliased task finished');
+  assert.equal(bridge.tasks.getSessionId('oc_chat', ws, 'claude'), newId);
+  await bridge.dispose();
+});
+
+test('quota: report formats remaining/reset times and /quota + panel button return the card', async () => {
+  const now = new Date(2026, 11, 27, 12, 0, 0).getTime();
+  const at = (hours: number) => Math.floor((now + hours * 3600_000) / 1000);
+  const data = {
+    schema: 2,
+    fetched_at: Math.floor(now / 1000),
+    codex: [
+      {
+        name: 'main',
+        active: true,
+        email: 'secret-user@example.com',
+        plan: 'plus',
+        error: null,
+        five_hour: { remaining_percent: 98, resets_at: at(2.5) },
+        weekly: { remaining_percent: 4, resets_at: at(72) },
+        limit_reached: false,
+      },
+      {
+        name: 'acc2',
+        active: false,
+        email: 'other@example.com',
+        plan: 'plus',
+        error: null,
+        five_hour: { remaining_percent: 0, resets_at: at(1) },
+        weekly: { remaining_percent: 69, resets_at: at(24 * 6 + 13) },
+        limit_reached: true,
+      },
+    ],
+    claude: {
+      label: 'Claude',
+      error: null,
+      five_hour: { remaining_percent: 99, resets_at: at(3) },
+      weekly: { remaining_percent: 29, resets_at: at(24 * 3 + 4) },
+      monthly: { remaining_percent: 52, resets_at: at(24 * 21 + 13) },
+    },
+    antigravity: {
+      label: 'Antigravity',
+      error: null,
+      groups: {
+        gemini: {
+          five_hour: { remaining_percent: 100, resets_at: at(5) },
+          weekly: { remaining_percent: 70, resets_at: at(48) },
+        },
+        claude: { weekly: { remaining_percent: 29, resets_at: at(24 * 3 + 6) } },
+      },
+    },
+    gemini: { error: '未登录（先运行 gemini 完成登录）' },
+    qwen: { error: '未登录（Qwen Code 未登录）' },
+    copilot: { note: '已安装（GitHub Copilot 未提供个人额度查询接口）' },
+    cline: { plan: { name: 'Cline Pass (Monthly)', current_period_end: at(20) }, balance: 0 },
+  };
+  const report = buildQuotaReport(data, now);
+  assert.match(report.text, /\*\*Codex\*\*/);
+  assert.match(report.text, /- \*\*main\*\*（✅ 当前 · plus）/);
+  assert.match(report.text, /5 小时：剩余 \*\*98%\*\* · 重置 今天 14:30（2 小时 30 分钟后）/);
+  assert.match(report.text, /每周：剩余 \*\*4%\*\* · 重置 12-30 12:00（3 天后）/);
+  assert.match(report.text, /\*\*Claude\*\*\n  - 🟢 5 小时：剩余 \*\*99%\*\*/);
+  assert.match(report.text, /- \*\*Gemini\*\*/);
+  assert.match(report.text, /\*\*Gemini\*\*：⚠️ 未登录/);
+  assert.match(report.text, /\*\*Cline\*\*：余额 \*\*0\*\* · Cline Pass \(Monthly\)/);
+  assert.equal(report.hasLow, true);
+  assert.doesNotMatch(
+    report.text,
+    /secret-user@example\.com|other@example\.com/,
+    'account emails are not shown in Feishu cards',
+  );
+  assert.equal(normalizeVoiceCommand('查看额度'), '/quota');
+  assert.equal(normalizeVoiceCommand('quota'), '/quota');
+
+  const { bridge, mock } = await startBridge({}, { quotaProvider: async () => ({ data }) });
+  await mock.injectMessage(incoming('/quota'));
+  await waitFor(
+    () => mock.records.some((r) => r.kind === 'reply' && cardText(r.card).includes('Agent 剩余额度')),
+    3000,
+    'quota card reply',
+  );
+  const quotaRec = [...mock.records]
+    .reverse()
+    .find((r) => r.kind === 'reply' && cardText(r.card).includes('Agent 剩余额度'))!;
+  const body = cardText(quotaRec.card);
+  assert.match(body, /剩余 \*\*98%\*\*/);
+  assert.match(body, /重置 今天 14:30/);
+  assert.match(body, /Claude/);
+  assert.match(body, /Codex/);
+  assert.doesNotMatch(body, /secret-user@example\.com/);
+
+  await mock.injectMessage(incoming('/额度'));
+  await waitFor(
+    () => mock.records.filter((r) => r.kind === 'reply' && cardText(r.card).includes('Agent 剩余额度')).length >= 2,
+    3000,
+    'Chinese quota alias',
+  );
+
+  await mock.injectMessage(incoming('/panel'));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('快捷切换'), 3000, 'panel card');
+  const panel = mock.lastRecord()!.card as any;
+  const quotaAction = panel.elements
+    .filter((e: any) => e.tag === 'action')
+    .flatMap((e: any) => e.actions)
+    .find((a: any) => a.value?.act === 'quota');
+  assert.ok(quotaAction, 'panel has quota button');
+  const resp = await mock.injectAction({ operatorOpenId: 'ou_owner', chatId: 'oc_chat', value: quotaAction.value });
+  assert.ok(resp.card?.data);
+  assert.match(cardText(resp.card!.data), /Agent 剩余额度/);
+  assert.match(cardText(resp.card!.data), /剩余 \*\*99%\*\*/);
   await bridge.dispose();
 });

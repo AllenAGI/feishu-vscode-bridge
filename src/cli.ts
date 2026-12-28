@@ -39,6 +39,18 @@ function envSessionId(): string | undefined {
   return undefined;
 }
 
+function runtimeVersionAtLeast(actual: string | undefined, minimum: string): boolean {
+  const parse = (value: string) => String(value || '').split('.').map((part) => Number(part) || 0);
+  const a = parse(actual || '');
+  const b = parse(minimum);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const x = a[i] || 0;
+    const y = b[i] || 0;
+    if (x !== y) return x > y;
+  }
+  return true;
+}
+
 function readRuntime(): Runtime {
   if (!fs.existsSync(runtimeFile)) {
     fail(
@@ -155,11 +167,11 @@ function printHelp(): void {
       '',
       '用法:',
       '  feishu-bridge status                          查看连接、工作区与任务概况',
-      '  feishu-bridge task <任务内容> [--workspace 名称] [--agent claude|codex|custom]',
+      '  feishu-bridge task <任务内容> [--workspace 名称] [--agent claude|codex|antigravity|custom]',
       '                                                在 VS Code 工作区派发一个 Agent 任务，完成后推送飞书',
       '  feishu-bridge notify <标题> [正文] [--level info|success|error|warning] [--workspace 名称|路径]',
       '                                                向飞书推送一条状态提醒卡片',
-      '        [--session-id ID] [--agent claude|codex|custom] [--source terminal|vscode|cli]',
+      '        [--session-id ID] [--agent claude|codex|antigravity|custom] [--source terminal|vscode|cli]',
       '        [--task-summary 任务概述] [--turn-key 轮次键]',
       '                                                附带会话上下文与任务概述（卡片顶部和标题显示）。',
       '                                                同一 --turn-key 的多次通知会原地更新同一张卡片，不会重复发消息。',
@@ -168,7 +180,9 @@ function printHelp(): void {
       '  feishu-bridge ask <问题> --option "选项1" --option "选项2" [--option "选项3|说明"]',
       '                                                给飞书推送可点选择卡片并等待用户点选，返回所选选项',
       '        [--detail 补充说明] [--timeout 540] [--workspace 名称|路径] [--target oc_xxx|ou_xxx]',
-      '        [--agent claude|codex|custom] [--session-id ID] [--source terminal|vscode|cli] [--no-wait]',
+      '        [--agent claude|codex|antigravity|custom] [--session-id ID] [--source terminal|vscode|cli] [--no-wait]',
+      '        [--after-result]                         任务内使用：先输出最终结果，任务结果发到飞书后再推送此选择卡片；',
+      '                                                用户点选后自动续接当前会话继续处理（不阻塞当前回合）',
       '                                                供 Agent 需要用户做决策时使用（点击结果回到调用命令）',
       '  feishu-bridge ask-status <选择ID>             查看一条选择卡片的状态与结果',
       '  feishu-bridge list                            列出最近任务',
@@ -233,7 +247,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === '--version' || command === '-v') {
-    process.stdout.write('feishu-bridge 0.26.4\n');
+    process.stdout.write('feishu-bridge 0.26.7\n');
     return;
   }
 
@@ -307,7 +321,7 @@ async function main(): Promise<void> {
     }
     case 'task': {
       const prompt = positional.slice(1).join(' ').trim();
-      if (!prompt) fail('用法: feishu-bridge task <任务内容> [--workspace 名称] [--agent claude|codex|custom]');
+      if (!prompt) fail('用法: feishu-bridge task <任务内容> [--workspace 名称] [--agent claude|codex|antigravity|custom]');
       const body: Record<string, unknown> = { prompt, source: 'cli' };
       if (typeof flags.workspace === 'string') body.workspace = flags.workspace;
       if (typeof flags.agent === 'string') body.agent = flags.agent;
@@ -356,8 +370,31 @@ async function main(): Promise<void> {
       const options = optionArgs.map(parseAskOption).filter((o) => o.label);
       if (!options.length) fail('至少需要一个 --option 选项（可用 "标签|说明" 附带说明）');
       const timeoutSeconds = Math.min(1800, Math.max(1, Math.round(Number(flags.timeout ?? 540)) || 540));
-      const wait = flags['no-wait'] !== true;
       const taskIdEnv = Number(process.env.FEISHU_BRIDGE_TASK_ID);
+      const inTask = Number.isInteger(taskIdEnv) && taskIdEnv > 0;
+      // `--after-result` defers the card until the task result is sent. Commit confirmation
+      // questions are auto-detected too so older instructions/prompts still get result-first order.
+      const runtimeVersion = readRuntime().version;
+      const supportsDeferredAsk = runtimeVersionAtLeast(runtimeVersion, '0.26.6');
+      const autoCommitAfterResult =
+        !flags['after-result'] &&
+        !wantJson &&
+        inTask &&
+        supportsDeferredAsk &&
+        /提交当前改动|是否提交当前改动/.test(question) &&
+        options.some((o) => /暂不提交|先不提交/.test(o.label));
+      let afterResult = flags['after-result'] === true || autoCommitAfterResult;
+      if (flags['after-result'] === true && !inTask) {
+        fail('--after-result 只能在飞书桥任务内使用（缺少 FEISHU_BRIDGE_TASK_ID）。', 1);
+      }
+      if (afterResult && !supportsDeferredAsk) {
+        process.stderr.write(
+          `当前飞书桥执行核心 v${runtimeVersion || '?'} 不支持延后选择卡片（需要 v0.26.6+），` +
+            '回退为普通阻塞 ask（等待点选）。\n',
+        );
+        afterResult = false;
+      }
+      const wait = flags['no-wait'] !== true && !afterResult;
       const workspace =
         typeof flags.workspace === 'string' && flags.workspace
           ? flags.workspace
@@ -368,6 +405,7 @@ async function main(): Promise<void> {
         workspace,
         wait,
         timeoutSeconds,
+        ...(afterResult ? { deferUntilResult: true } : {}),
       };
       if (typeof flags.detail === 'string' && flags.detail) body.detail = flags.detail;
       else if (typeof flags.body === 'string' && flags.body) body.detail = flags.body;
@@ -377,10 +415,17 @@ async function main(): Promise<void> {
       if (typeof flags.source === 'string' && flags.source) body.source = flags.source;
       if (typeof flags['task-summary'] === 'string' && flags['task-summary']) body.taskSummary = flags['task-summary'];
       if (typeof flags.target === 'string' && flags.target) body.target = flags.target;
-      if (Number.isInteger(taskIdEnv) && taskIdEnv > 0) body.taskId = taskIdEnv;
+      if (inTask) body.taskId = taskIdEnv;
       const r = await api('POST', '/ask', body, false, (wait ? timeoutSeconds : 0) * 1000 + 20_000);
       if (wantJson) {
         process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
+        return;
+      }
+      if (r.status === 'deferred') {
+        process.stdout.write(
+          `已登记选择卡片 ${r.ask?.id ?? ''}，将在本条任务结果发送后推送到飞书；` +
+            '用户点选后会自动续接当前会话继续处理。请直接输出最终结果，无需等待，也不要重复发起同一选择卡片。\n',
+        );
         return;
       }
       if (!wait) {

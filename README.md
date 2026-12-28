@@ -23,6 +23,17 @@
 - 当前示例：`film.mp4` → `http://192.168.1.5:18793/_files/studio5-CW3Rrm/director/53bdc6b946eda5/film.mp4`；新增根目录只需在 `mobile-lan.json` 的 `files.roots` 里加路径并重载代理服务（`systemctl --user restart feishu-bridge-mobile-proxy`）。
 - 说明：Hook 脚本位于热生效层，已有的完成通知链路立即生效；任务卡片/日志的改写与 v0.23+ daemon 模式随重载后的新扩展生效。
 
+**修复中间回复重复推送（v0.26.13）**
+
+- 问题：v0.26.11 的中间回复监听每 1 秒轮询一次，但飞书 API 发送耗时可能超过 1 秒；上一轮发送还未完成时下一轮轮询再次取到同一条 pending 文本，导致同一条中间回复被连续推送两次（legbot 工作区 Codex 会话出现多条相同卡片）。
+- 修复：`pollReplyWatches` 增加互斥标志，上一轮轮询（含发送）未完成时跳过新 tick；pending 队列改为发送前先出队、失败再放回；同时按规范化文本做 15 秒内去重（覆盖 transcript 重复写入同一文本的情况）。新增慢发送重叠轮询 + 重复文本测试，`npm test` 104/105（唯一失败仍为既有 quota 日期敏感测试），typecheck/build 通过。
+
+**快捷切换面板支持 Antigravity（v0.26.12）**
+
+- `/panel`（以及 `/agent`、`/ws` 无参数）的 Agent 按钮新增 `antigravity`：点击即可把当前聊天/话题切到 Antigravity（`agy`），后续任务按 Antigravity CLI 执行；也可以直接发 `antigravity`、`/agent antigravity` 或语音「切换到 antigravity」切换。
+- 默认 Agent 设置（VS Code 配置、daemon-settings、CLI `--agent`）同步接受 `antigravity`。
+- 额外虚拟工作区新增 `multi_agent_cooperation`（`~/workspace/multi_agent_cooperation`），在 `/panel`、`/ws` 列表里直接可选。
+
 **Agent 需要你决策时推送可点选择卡片（v0.26.0）**
 
 - **给 Agent 的决策选项 = 飞书可点选择卡片**：新增本地 API `POST /ask`、`GET /ask/:id`、`GET /asks`、`POST /ask/:id/cancel` 与 CLI `feishu-bridge ask "<问题>" --option "选项1" --option "选项2"`。卡片显示问题、补充说明（`--detail` / `--body`）和每个选项（`--option "标签|说明"`，最多 8 个）；点击按钮会走现有卡片回调 `card.action.trigger`（`act: "ask"`），桥校验 `allowedOpenIds` 后把选择结果写回等待中的请求，并把卡片原地更新为「✅ 已选择 / ⌛ 已过期 / 🚫 已取消」（镜像到多个目标群的卡片副本也会同步更新）。等待超时默认 540 秒（`--timeout` 1–1800 秒，超时 CLI 退出码 3、取消退出码 4）；`--no-wait` 只发卡片返回选择 ID，`ask-status <选择ID>` 查询状态；`--workspace` 默认取 `FEISHU_BRIDGE_WORKSPACE` 或当前目录，任务内调用（带 `FEISHU_BRIDGE_TASK_ID`）会同时投到该任务所在聊天；也可用 `--target oc_xxx|ou_xxx` 指定聊天。选择记录持久化在 `data/asks.json`，重启后未完成的旧选择标记为过期。
@@ -62,7 +73,7 @@
 - **所有发往飞书的消息在任务描述之前显示会话 id（v0.26.2）**：完成通知（Claude / Codex / Antigravity Hook，含旧桥热生效层）正文在 `**任务概述**` 前加 `**会话**：\`<完整 session_id>\``，卡片标题在任务概述前加 `· 会话 <前 8 位>`；任务卡/日志卡把 `**会话**：…` 行移到 `**任务概述**` 之前并在标题加会话短 id；`/ask` 选择卡片在问题前显示完整会话 id、标题加短 id；`feishu-bridge ask/notify` 未显式传 `--session-id` 时自动读取当前 Agent 环境变量（`CLAUDE_CODE_SESSION_ID` / `CLAUDE_SESSION_ID` / `CODEX_THREAD_ID` / `ANTIGRAVITY_CONVERSATION_ID`）。
 - **引用旧会话卡片自动转到上下文切换后的新会话（v0.26.3）**：当 Claude / Codex / Antigravity 会话因上下文超限（或手动切换）而开了新会话后，再引用**旧会话的完成通知卡片**发消息时，桥会自动找到该旧会话的后继新会话并把消息投递/续接到新会话，不再尝试恢复已失效的旧会话、也不会再被旧会话的上下文超限 Hook 拦下。识别方式：读取新会话开头切换提示里的旧 transcript/session 引用（`接手 … 会话` / `旧会话完整记录`）+ `~/.local/state/agent-brain/switch.json` 的切换时间，支持链式连续切换（旧 → 中 → 最新）；同时更新已保存的引用上下文（记录 `redirectedFrom`），投递确认卡会注明「旧会话 → 新会话」，后续再引用同一张旧卡片也直接走新会话。已经发出的旧卡片无需重新发送，首次引用时实时解析；不依赖重载 VS Code（随 daemon 热重启生效）。
 - **Claude Code / Codex / Antigravity 完成通知提取本轮用户请求**：`feishu-stop-notify.py`、`feishu-agent-notify.py`、`feishu-codex-notify.py` 从 transcript / `input-messages` 提取最后一条真实用户请求作为任务概述，写入正文并传 `--task-summary` 给 `feishu-bridge notify`（旧版桥也能直接从正文看到）；Antigravity 会去掉 `<USER_REQUEST>` / `<ADDITIONAL_METADATA>` 包装，Codex 会跳过注入的 `AGENTS.md` 指令。
-- **固定目录的额外虚拟工作区**：在 `~/.feishu-vscode-bridge/data/extra-workspaces.json` 写入 `["/path", ...]` 或 `[{"name": "显示名", "path": "/目录"}]`（支持 `~`，目录需存在），即可在 `/ws`、`/panel` 列表里多出这些工作区。它们和 `terminal-cli` 一样由主窗口在对应目录本机执行，不需要 VS Code 窗口打开该目录；固定目录用路径作为绑定键，`terminal-cli` 仍使用 `@terminal-cli`。当前已配置 `allen-agent-brain`（`~/workspace/allen-agent-brain`）和 `feishu-bridge`（`~/workspace/feishu-vscode-bridge`）。
+- **固定目录的额外虚拟工作区**：在 `~/.feishu-vscode-bridge/data/extra-workspaces.json` 写入 `["/path", ...]` 或 `[{"name": "显示名", "path": "/目录"}]`（支持 `~`，目录需存在），即可在 `/ws`、`/panel` 列表里多出这些工作区。它们和 `terminal-cli` 一样由主窗口在对应目录本机执行，不需要 VS Code 窗口打开该目录；固定目录用路径作为绑定键，`terminal-cli` 仍使用 `@terminal-cli`。当前已配置 `allen-agent-brain`（`~/workspace/allen-agent-brain`）、`feishu-bridge`（`~/workspace/feishu-vscode-bridge`）和 `multi_agent_cooperation`（`~/workspace/multi_agent_cooperation`）。
 
 **引用 VS Code Antigravity 通知卡投递到原聊天界面（v0.21.1）**
 
@@ -104,7 +115,7 @@
 
 **Side question + 长任务完成提醒（v0.19.0）**
 
-- **Side question 不中断正在运行的任务**：如果对应聊天（或话题）已有任务在运行，直接再发普通文字不会打断主任务、也不会排在任务队列里，而是作为 **Side question**：主任务继续运行，桥另起一个只读的独立 Agent 进程（Claude `--permission-mode plan` / Codex `-s read-only`），带上主任务原始请求、最近进度与日志路径去回答你的问题，结果更新在单独的 Side question 卡片里。命令（`/stop`、`/log` 等）和切换 Agent / 工作区仍按原逻辑生效；引用任务卡片续聊也不变。
+- **任务运行中再发消息默认排队，`btw` 才走 Side question**：如果对应聊天（或话题）已有任务在运行/排队，直接再发普通文字会作为**后续任务进入任务队列**（排在当前任务后，继续沿用同一会话上下文，不再打断主任务）；只有显式发送 `/btw <问题>` 或 `btw <问题>`（支持 `btw:` / `btw：`）时才作为 **Side question**：主任务继续运行，桥另起一个只读的独立 Agent 进程（Claude `--permission-mode plan` / Codex `-s read-only`），带上主任务原始请求、最近进度与日志路径去回答你的问题，结果更新在单独的 Side question 卡片里。v0.26.11 起询问进度/状态的消息（如「进度怎么样」「跑完了么」）也会自动走 Side question 并把当前进度返回飞书。命令（`/stop`、`/log` 等）和切换 Agent / 工作区仍按原逻辑生效；引用任务卡片续聊也不变。
 - **长任务完成/失败补发顶层提醒**：飞书原地更新卡片（`patch`）不会触发新消息提醒，所以任务运行达到 `feishuBridge.notifyFinishMinSeconds`（默认 `10` 秒，设为 `0` 表示每个结束任务都提醒）后，在匹配该工作区的通知群再发一条顶层完成/失败提醒卡片（含摘要，同样改写手机链接）；短任务只更新原卡片，避免每个任务双消息。
 
 **群通知默认开启 + 引用续聊卡片直达对应聊天（v0.18.0）**
@@ -114,7 +125,7 @@
 
 **更稳的表格渲染 + 手机可打开链接（v0.17.0）**
 
-- **表格兜底增强**：`sanitizeFeishuMarkdown` 现在兼容单横线分隔符（`| - | - |`）、对齐表头、无表头/截断的管道表格、引用块里的表格；终端 Claude / Codex 完成通知的摘要上限从 1200 提到 2600 字，减少表格被截断成残缺原始 `|` 的情况。Feishu 卡片 markdown 不支持原生表格，仍会转成 `- **列名**：值 · ...` 的可读列表。
+- **表格兜底增强**：`sanitizeFeishuMarkdown` 现在兼容单横线分隔符（`| - | - |`）、对齐表头、无表头/截断的管道表格、引用块里的表格；终端 Claude / Codex 完成通知的摘要上限从 1200 提到 2600 字，减少表格被截断成残缺原始 `|` 的情况。Feishu 卡片 markdown 不支持原生表格；v0.26.10 起卡片改为渲染原生 `table` 组件，仅在无法使用表格组件时回退成 `- **列名**：值 · ...` 列表。
 - **手机打开本机网页**：新增 `data/mobile-lan.json` 配置（`{ "host": "192.168.1.5", "ports": { "3978": 13978, "8792": 18792 } }`）；任务卡片的结果/错误/进度、以及 `notify` 通知正文里的 `http://127.0.0.1:PORT/...` / `http://localhost:PORT/...` 会自动改写成 `http://<host>:<映射端口>/...`，保留原路径/参数/markdown 格式，未配置映射的端口保持不变。
   - 手机访问 WSL 里的本地服务时，在 Windows 上配置端口转发（`netsh interface portproxy` 0.0.0.0:外端口 → 127.0.0.1:代理端口）和仅 `LocalSubnet` 的防火墙放行；外端口不要直接转发到只接受 localhost Host/Origin 的服务。
   - `scripts/mobile-lan-proxy.mjs` 是配套的就近反向代理：监听 `127.0.0.1:(外端口+30000)`（例如 13978→本机代理端口 43978），把 Host/Origin 改写为对应本地端口，把响应里的 `Access-Control-Allow-Origin` 还原成手机页面的 origin，并把 HTML/JSON 里的 `127.0.0.1/localhost:内端口` 改成 `host:外端口`（支持 Allen Studio 这类单文件前端 + 多个本地 API 服务），同时提供 v0.25.0 的 `/_files/` 本机视频/文件网关。用 systemd 用户服务 `feishu-bridge-mobile-proxy.service` 常驻；Windows portproxy 的 `connectport` 填 `外端口+30000`。
@@ -454,3 +465,53 @@ bash scripts/install-local.sh   # 构建 + 打包 + 安装进 WSL 的 VS Code Se
 - 现象与原因：手机飞书里打开电脑侧 `film.mp4` 能播放画面但没有声音。排查发现视频本身有正常音量（`mean_volume -18.3 dB`），但音频轨道是 **MP3-in-MP4**（`codec_name=mp3`、`codec_tag=mp4a`）；桌面浏览器可解，iOS/手机端原生播放器通常按 `mp4a` 当 AAC 解码，结果静音。部分 Director/ffmpeg 产物会默认用 `libmp3lame` 写 MP4。
 - 修复（文件网关热生效，无需重载 VS Code）：`scripts/mobile-lan-proxy.mjs` 在 `/_files/` 提供 `.mp4/.m4v` 前先用 `ffprobe` 检查音频编码；不是 AAC（如 mp3/pcm）时，用 `ffmpeg -c:v copy -c:a aac -b:a 192k -movflags +faststart` 只转码音频、视频流原样复制，输出缓存到 `~/.cache/feishu-bridge/media/<hash>-<mtime>-<size>.mp4`，同一次文件后续 Range 请求直接走缓存并记住判断结果；音频已是 AAC 或无音轨的文件保持原文件直出。转码失败会自动回退原文件并写日志。
 - 验证：真实 `film.mp4` 经网关首次请求约 2.7s 生成缓存，之后 HEAD/Range 约 60–80ms；缓存文件 `ffprobe` 为 `h264 + aac`，`volumedetect` 音量与原文件一致（`-18.3 dB` 均值 / `-1.7 dB` 峰值）。代理服务已重启，正在运行新逻辑。
+
+**Codex VS Code 聊天投递来源/文案修复（v0.26.5）**
+
+- 修复 Codex 在 VS Code 聊天（`codex_vscode` / `originator=codex_vscode, source=vscode`）里的 Stop Hook 被误判为终端会话：`scripts/feishu-agent-notify.py` 与 `scripts/feishu-codex-notify.py` 优先读取 Codex transcript 首行 `session_meta`（`originator`/`source`）判断来源，不再依赖祖先进程名（避免把 `codex-code-mode-host` 之类的辅助进程误当终端）；仅在没有 `session_meta` 时回退祖先链扫描（并只在发现 `app-server` 时判 VS Code）。新通知卡片标题为 `Codex 完成 …`（无「终端」后缀）、正文 `**来源**：VS Code`。
+- 桥接层（daemon）补齐 VS Code Codex 引用上下文投递：`canDeliverQuotedContext` 允许 `vscode+codex`，确认卡/日志显示「💻 已投递到 VS Code Codex 聊天」而非终端；由于旧版扩展只通过 `source=terminal` 走 `codex queue --thread`，传输层对 Codex 仍传 `source=terminal`（投递机制不变，只是 UI/日志按真实来源显示），无需重载 VS Code。
+- 历史误标的旧 Codex 卡片：引用时用 transcript 的 `session_meta` 自动纠正 `quoted-contexts.json` 中的 `source`（terminal → vscode），旧卡片也能显示 VS Code Codex 聊天并走队列投递。终端 Codex（`codex-tui`/`source=cli`）保持「终端」文案不变。
+- 新增 2 项回归测试（Hook 来源识别 + 旧卡片自动纠正/VS Code Codex 投递），`npm test` 86/86、typecheck、Python `py_compile`、build 全过；真实会话 `01a2b4fc…` dry-run 验证来源为 vscode。
+
+**先发结果、再发是否提交卡片（v0.26.6）**
+
+- 问题：Agent 在任务里调用 `feishu-bridge ask "是否提交当前改动？"` 会立刻把选择卡片发到飞书并阻塞等待，任务最终结果要等 Agent 退出后才更新/发送，所以顺序总是「提交卡片 → 结果」。用户要求改为「结果 → 是否提交」。
+- 新增 `feishu-bridge ask ... --after-result`（HTTP/API `deferUntilResult: true`）：
+  - 任务内调用时立即返回（不会阻塞当前回合），`asks.json` 记录为延后待发；
+  - 任务结束 `onTaskEvent(finished)` 先等待初始任务卡创建完成、再 `flushCard` 把最终结果写入任务卡/发出完成提醒，最后才发送延后选择卡片；
+  - 卡片超时从实际发送时刻开始计算；任务被停止时取消未发送的延后卡片；
+  - 用户点选后，桥自动用原任务的工作区/Agent/会话/聊天入队一个后续任务（`resumeSessionId` 续接原会话），提示语包含所选标签，由 Agent 执行 `git commit` + `git push` / 仅 commit / 暂不提交等；不会重复触发同一张卡片；
+  - `--after-result` 只允许在飞书桥任务内使用（需要 `FEISHU_BRIDGE_TASK_ID`）；非任务场景继续使用原有阻塞 `ask`。
+- 自动识别兼容：任务内 `feishu-bridge ask "是否提交当前改动？"` 且选项包含「暂不提交」时，即使旧提示词/旧 Agent 未带 `--after-result` 也会自动延后；`--json` 调用与 `AskUserQuestion` Hook 不参与自动延后（仍阻塞等待点选以返回给当前调用）。
+- 内部改动：`AskRecord/AskSummary/AskInput` 增加 `taskId/targets/timeoutSeconds/deferUntilResult/followUpOnAnswer/followUpStarted/deferred`；`flushCard` 记录每个任务的在途 Promise（`cardFlushRuns`）以便 `finished` 事件准确等待最终结果刷新；`onTaskEvent(created)` 记录初始化 Promise 供结果排序等待。
+- 验证：新增 2 项测试（Bridge 延后卡片顺序 + 点选自动续接任务；CLI 自动识别提交问题并延后），`npm test` 88/88、typecheck、build 全过。
+- 版本兜底：CLI 会读取 `runtime.json` 的 daemon 版本；若执行核心仍是 < 0.26.6，`--after-result` / 自动提交识别会自动回退为普通阻塞 `ask` 并在 stderr 提示等待核心热重启后再用，避免旧核心忽略延后字段导致卡片先发或点选后无人续接。
+
+**飞书查看各 Agent 剩余额度与重置时间（v0.26.7）**
+
+- 新增飞书命令 `/quota`（中文别名 `/额度`、`/余量`、`/用量`；语音说“查看额度/剩余额度/额度”也可识别），在 `/panel` 快捷面板也加了「📊 查看额度」按钮；点击后返回一张卡片，列出：
+  - **Codex** 各账号（当前账号标记 ✅、plan、`limit_reached` 标记）5 小时 / 每周剩余百分比与重置时间；
+  - **Claude** 5 小时 / 每周 / 每月剩余百分比与重置时间；
+  - **Antigravity** 下 Gemini / Claude 分组的剩余与重置时间；
+  - **Gemini / Qwen / Copilot / Cline** 的登录状态、说明、余额与周期结束时间等；
+- 数据来自 WSL 本机 `ai-capacity --json`（可用 `FEISHU_BRIDGE_CAPACITY_BIN` 覆盖路径），每次 `/quota` 实时查询；剩余 ≤5% 的窗口标红/橙色并让卡片变橙，20% 以下橙；时间显示为本地日期时间 + 相对倒计时（如“今天 14:30（2 小时 30 分钟后）”），不展示账号邮箱。
+- 实现：新增 `src/core/quota.ts`（`fetchCapacity` + `buildQuotaReport`），Bridge 增加 `quotaProvider` 注入（测试）与 `buildQuotaCard`；`/quota` 命令、`/panel` 按钮 `act=quota`、帮助卡片更新；新增 quota 测试，`npm test` 89/89、typecheck/build 全过；版本 0.26.7，daemon dist 已热拷，任务结束后空闲自动热重启生效。
+
+**任务运行中问进度自动 Side chat + 中间回复推送飞书（v0.26.11）**
+
+- **运行中任务询问进度走 Side chat**：某个聊天/话题有任务正在运行时，用户发「进度怎么样」「跑完了么」「现在做到哪了」「什么状态」「啥情况」等询问进度/状态的消息，会自动当作 **Side question**（只读 side chat）处理：主任务继续运行不打断、不排队；飞书先立即回一张含**当前进度 + 最近步骤**的 ack 卡片，再另起只读 Agent 结合主任务原始请求、实时进度与日志回答，结果原地更新回飞书。其他普通消息仍按 v0.26.8 默认进入任务排队，显式 `/btw` / `btw` 仍可强制 Side question。
+- **引用 VS Code / 终端会话后，用户问的中间回复也实时推回飞书**：以前引用 Claude Code / Codex 完成通知卡片发消息后，只有整轮结束的 Stop Hook 才推回结果；现在对 VS Code Claude/Codex 聊天、终端 Claude/Codex 会话的引用投递，会从投递时的 transcript 偏移开始监听新写入的 assistant 文本，每出现一段文本回复就以「中间回复」卡片实时回复到用户发消息的聊天/话题（带会话主标题，支持表格/链接改写，并登记为可引用上下文）。同一轮 Stop Hook 的最终摘要如果已经作为中间回复推过，会原地把那张卡片更新为完成卡片，不重复发消息；Stop Hook 到达后停止监听，避免把之后 VS Code 里的普通聊天误推到飞书。
+- 实现：新增 `src/core/replyWatcher.ts`（增量读取 JSONL、Claude/Codex assistant 文本提取、transcript 路径解析）；`Bridge` 增加引用投递后的监听表与轮询（`replyWatchPollMs` 可调，默认 1s）、中间回复卡片发送/引用登记、与 Stop Hook `turnKey` 去重合并；`handleText` 新增进度问句识别 `isProgressQuestion`，命中运行中任务时转 Side question；`localSessions.ts` 导出 `findClaudeTranscript`；新增 3 项测试（transcript 增量读取/提取、中间回复推送与去重停止、运行中进度提问 Side chat 不排队），`npm test` 103/104（唯一失败为既有 quota 日期敏感测试，与本次无关），typecheck、build 通过。
+
+**飞书卡片原生表格：横屏 / 左右拖动查看长表格（v0.26.10）**
+
+- 任务结果、错误、通知、文本卡片、Side question、选择卡片里的 Markdown 管道表格不再转成难读的 `- 列名：值` 项目符号，而是生成飞书卡片原生 `table` 组件：列对齐、表头加粗、首列冻结，列总宽超出卡片时可**左右拖动查看**，手机**横屏**也能看到更多列；宽表格下方会提示「左右拖动查看完整列 · 手机横屏可看更多列」。
+- 列宽按内容估算并固定为 96–260px（保证长文本可读，同时让多列表格真正产生横向滚动），每页最多 10 行由飞书表格自带翻页；单张卡片最多 5 个表格，超出或单表过大时自动回退项目符号/截断行数并提示（任务卡会提示用 `/log <任务号>` 看全文），避免超过飞书卡片 30KB 限制。
+- 兼容处理：支持无外层竖线、单横线分隔、对齐、引用块、单元格里的内联代码 `a|b` 与 `\|` 转义；代码块中的表格保持原样；表格单元格里的 LaTeX 公式仍会转成可读文本。表格组件要求飞书客户端 v7.4+（`lark_md` 单元格 v7.10+）。
+- 实现：`cards.ts` 新增 `feishuMarkdownElements`，`taskCard` / `notifyCard` / `textCard` / `askCard` 统一走该函数拆分为 markdown + table 元素；`splitTableRow` 改为识别反引号内竖线；新增 6 项表格/卡片测试，typecheck、build 通过。
+
+**飞书消息显示会话主标题（v0.26.9）**
+
+- 每条与 Agent 会话相关的飞书消息（任务卡/日志卡/完成提醒、Hook 完成通知、选择卡片、Side question、引用投递/续聊确认、停止回复等）都会在卡片标题最前面加 `【会话主标题】`，并在正文第一行加 `**主标题**：…`，这样在同一聊天里能一眼看出消息对应哪段会话。
+- 主标题取自各 Agent 自己的会话标题：Claude Code transcript 最新 `ai-title`（没有时回退到首条用户消息）、Codex `session_index.jsonl` 的 `thread_name`、Antigravity `annotations/<会话id>.pbtxt` 的 `title`；查询失败或会话未知时卡片保持原样。
+- 实现：`localSessions.ts` 新增 `resolveSessionTitle`；`cards.ts` 的 taskCard/logCard/notifyCard/askCard/textCard 支持会话标题前缀与主标题行；Bridge 用会话 id + 工作区 + Agent 解析并短时缓存（5 秒），覆盖任务、通知、选择卡片与引用/Side question 等路径；新增 3 项测试（标题解析、卡片标题、Bridge 任务/通知），`npm test` 93/93、typecheck、build 通过。

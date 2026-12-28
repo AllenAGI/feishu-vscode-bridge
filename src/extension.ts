@@ -412,7 +412,7 @@ function readSettings(appSecret: string): BridgeSettings {
     defaultReceiveIdType: (['open_id', 'chat_id', 'user_id', 'email'].includes(idType)
       ? idType
       : 'open_id') as BridgeSettings['defaultReceiveIdType'],
-    agent: ['claude', 'codex', 'custom'].includes(agent) ? agent : 'claude',
+    agent: ['claude', 'codex', 'antigravity', 'custom'].includes(agent) ? agent : 'claude',
     customCommand: String(cfg.get<string>('customCommand', DEFAULT_SETTINGS.customCommand) ?? 'claude'),
     customArgs: cfg.get<string[]>('customArgs', DEFAULT_SETTINGS.customArgs) ?? DEFAULT_SETTINGS.customArgs,
     maxConcurrentTasks: Math.max(1, Number(cfg.get<number>('maxConcurrentTasks', 1)) || 1),
@@ -1244,7 +1244,7 @@ class TasksTreeProvider implements vscode.TreeDataProvider<NodeInfo> {
       {
         id: 'info:agent',
         label: '默认 Agent',
-        description: `${settings.agent}（claude / codex / custom）`,
+        description: `${settings.agent}（claude / codex / antigravity / custom）`,
         icon: new vscode.ThemeIcon('hubot'),
       },
       daemonClient
@@ -1776,7 +1776,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
       const settings = readSettings(appSecretValue);
       const agentPick = await vscode.window.showQuickPick(
-        ['claude', 'codex', 'custom'].map((a) => ({ label: a, description: a === settings.agent ? '默认' : '' })),
+        ['claude', 'codex', 'antigravity', 'custom'].map((a) => ({ label: a, description: a === settings.agent ? '默认' : '' })),
         { title: '选择 Agent', ignoreFocusOut: true },
       );
       if (!agentPick) return;

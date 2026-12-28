@@ -114,14 +114,56 @@ def detect_antigravity_source(data: dict) -> str:
     return "terminal"
 
 
-def detect_codex_source() -> str:
+def codex_transcript_source(path: str) -> str:
+    """Authoritative client origin from the Codex transcript's `session_meta` record."""
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            head = fh.read(128 * 1024)
+    except OSError:
+        return ""
+    for line in head.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+        except Exception:
+            continue
+        if record.get("type") != "session_meta":
+            continue
+        payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+        origin = str(payload.get("originator") or "").strip().lower()
+        src = str(payload.get("source") or "").strip().lower()
+        if src == "vscode" or "vscode" in origin:
+            return "vscode"
+        if src in ("cli", "exec", "terminal") or "cli" in origin or "tui" in origin or "exec" in origin:
+            return "terminal"
+    return ""
+
+
+def detect_codex_source(data: dict) -> str:
+    payload = data if isinstance(data, dict) else {}
+    session_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
+    transcript = str(payload.get("transcript_path") or payload.get("transcriptPath") or "").strip()
+    if not transcript and session_id:
+        transcript = find_codex_transcript(session_id)
+    from_transcript = codex_transcript_source(transcript)
+    if from_transcript:
+        return from_transcript
+    # Older transcripts without session_meta: look at the ancestor process chain.
+    # Codex VS Code runs `codex ... app-server`; terminal sessions run `codex` / TUI.
+    # Scan the whole chain because intermediate helpers (e.g. codex-code-mode-host)
+    # may have a `codex*` executable name without `app-server` in their argv.
     for cmd in ancestor_cmdlines():
         parts = cmd.split()
         if not parts:
             continue
         exe = os.path.basename(parts[0]).lower()
         if exe in ("codex", "codex-cli") or exe.startswith("codex"):
-            return "vscode" if "app-server" in parts else "terminal"
+            if any(part == "app-server" or part.startswith("app-server") for part in parts):
+                return "vscode"
     return "terminal"
 
 
@@ -496,7 +538,7 @@ def main(argv=None) -> int:
         source = detect_antigravity_source(data)
         payload = build_antigravity_payload(data, source)
     else:
-        source = detect_codex_source()
+        source = detect_codex_source(data)
         payload = build_codex_payload(data, source)
     if payload:
         session_id = str(payload.get("sessionId") or "").strip()

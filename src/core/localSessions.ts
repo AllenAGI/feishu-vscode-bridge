@@ -278,6 +278,248 @@ export function findCodexSession(
   return all.find((s) => s.sessionId === q) ?? all.find((s) => s.sessionId.startsWith(q));
 }
 
+/**
+ * Read a Codex session's client origin from its transcript `session_meta`
+ * (`originator: codex_vscode / source: vscode` vs `codex-tui / cli`). Used to
+ * correct older notifications that were mislabeled as terminal.
+ */
+export function codexSessionOrigin(
+  sessionId: string,
+  opts: { homeDir?: string; codexRoot?: string } = {},
+): 'vscode' | 'terminal' | undefined {
+  const sid = String(sessionId ?? '').trim();
+  if (!sid) return undefined;
+  const root = opts.codexRoot ?? path.join(opts.homeDir ?? os.homedir(), '.codex');
+  const sessionsRoot = path.join(root, 'sessions');
+  let files: string[] = [];
+  try {
+    const rels = (fs.readdirSync(sessionsRoot, { recursive: true } as any) as string[])
+      .map((x) => String(x))
+      .filter((n) => n.endsWith('.jsonl') && path.basename(n).includes(sid));
+    files = rels.map((rel) => path.join(sessionsRoot, rel));
+  } catch {
+    return undefined;
+  }
+  for (const file of files) {
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || stat.size === 0) continue;
+      const length = Math.min(stat.size, 128 * 1024);
+      const fd = fs.openSync(file, 'r');
+      const buf = Buffer.alloc(length);
+      try {
+        fs.readSync(fd, buf, 0, length, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      for (const line of buf.toString('utf8').split('\n')) {
+        if (!line.trim()) continue;
+        let o: any;
+        try {
+          o = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (o?.type !== 'session_meta' || !o.payload) continue;
+        const payload = o.payload;
+        if (typeof payload.session_id === 'string' && payload.session_id && payload.session_id !== sid) continue;
+        if (typeof payload.id === 'string' && payload.id && payload.id !== sid) continue;
+        const origin = String(payload.originator ?? '').toLowerCase();
+        const src = String(payload.source ?? '').toLowerCase();
+        if (src === 'vscode' || origin.includes('vscode')) return 'vscode';
+        if (src === 'cli' || src === 'exec' || src === 'terminal' || origin.includes('cli') || origin.includes('tui') || origin.includes('exec')) {
+          return 'terminal';
+        }
+      }
+    } catch {
+      /* skip unreadable transcript */
+    }
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Human-readable main title for an agent session (Claude ai-title / Codex
+// thread_name / Antigravity annotation title). Cards use it as the main title so
+// messages from several sessions can be told apart at a glance.
+// ---------------------------------------------------------------------------
+
+export interface SessionTitleOptions {
+  sessionId?: string;
+  workspace?: string;
+  agent?: string;
+  /** Override ~/.claude/projects (tests). */
+  projectsRoot?: string;
+  /** Override ~/.codex (tests). */
+  codexRoot?: string;
+  /** Override ~/.gemini/antigravity roots (tests). */
+  antigravityRoots?: string[];
+  homeDir?: string;
+}
+
+const TITLE_TAIL_BYTES = 512 * 1024;
+const TITLE_HEAD_BYTES = 256 * 1024;
+const TITLE_MAX_CHARS = 120;
+
+function readFileSlice(file: string, start: number, length: number): string {
+  if (length <= 0) return '';
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(length);
+    const read = fs.readSync(fd, buf, 0, length, start);
+    return buf.toString('utf8', 0, read);
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function parseClaudeAiTitle(text: string): string | undefined {
+  const lines = text.split('\n');
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (!line.includes('"ai-title"')) continue;
+    try {
+      const item = JSON.parse(line);
+      if (item?.type === 'ai-title' && typeof item.aiTitle === 'string') {
+        const title = item.aiTitle.replace(/\s+/g, ' ').trim();
+        if (title) return title.slice(0, TITLE_MAX_CHARS);
+      }
+    } catch {
+      /* partial line from tail/head slicing */
+    }
+  }
+  return undefined;
+}
+
+function latestClaudeAiTitle(file: string): string | undefined {
+  let size = 0;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size === 0) return undefined;
+    size = stat.size;
+  } catch {
+    return undefined;
+  }
+  const tailStart = Math.max(0, size - TITLE_TAIL_BYTES);
+  let tail = readFileSlice(file, tailStart, size - tailStart);
+  if (tailStart > 0) {
+    const nl = tail.indexOf('\n');
+    if (nl >= 0) tail = tail.slice(nl + 1);
+  }
+  const found = parseClaudeAiTitle(tail);
+  if (found) return found;
+  if (tailStart > 0) {
+    const headLen = Math.min(size, TITLE_HEAD_BYTES);
+    const fromHead = parseClaudeAiTitle(readFileSlice(file, 0, headLen));
+    if (fromHead) return fromHead;
+  }
+  return undefined;
+}
+
+function firstClaudePromptTitle(file: string): string | undefined {
+  const head = readFileSlice(file, 0, TITLE_HEAD_BYTES);
+  for (const line of head.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const item = JSON.parse(line);
+      if (item?.type !== 'user' || item.isMeta || !item.message) continue;
+      const text = extractUserText(item.message);
+      if (text && !text.startsWith('<')) return text.slice(0, TITLE_MAX_CHARS);
+    } catch {
+      /* skip */
+    }
+  }
+  return undefined;
+}
+
+export function findClaudeTranscript(
+  sessionId: string,
+  workspace: string | undefined,
+  projectsRoot: string,
+): string | undefined {
+  if (workspace && path.isAbsolute(workspace)) {
+    const direct = path.join(claudeProjectDir(workspace, projectsRoot), `${sessionId}.jsonl`);
+    if (fs.existsSync(direct)) return direct;
+  }
+  let dirs: string[] = [];
+  try {
+    dirs = fs
+      .readdirSync(projectsRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch {
+    return undefined;
+  }
+  // A session's cwd may differ from the workspace path passed in; another project dir may own it.
+  for (const dir of dirs) {
+    const candidate = path.join(projectsRoot, dir, `${sessionId}.jsonl`);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function antigravitySessionTitle(sessionId: string, roots: string[]): string | undefined {
+  for (const root of roots) {
+    const file = path.join(root, 'annotations', `${sessionId}.pbtxt`);
+    let text = '';
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    const match = /\btitle:\s*"((?:\\.|[^"\\])*)"/.exec(text);
+    if (!match) continue;
+    const title = match[1]
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (title) return title.slice(0, TITLE_MAX_CHARS);
+  }
+  return undefined;
+}
+
+/** Resolve the agent's own session title (e.g. Claude's ai-title) for display on Feishu cards. */
+export function resolveSessionTitle(opts: SessionTitleOptions): string | undefined {
+  const sessionId = String(opts.sessionId ?? '').trim();
+  if (!sessionId) return undefined;
+  const agent = String(opts.agent ?? '').trim().toLowerCase();
+  const home = opts.homeDir ?? os.homedir();
+  const antigravityRoots =
+    opts.antigravityRoots ?? [path.join(home, '.gemini', 'antigravity'), path.join(home, '.gemini', 'antigravity-cli')];
+
+  if (agent === 'codex') {
+    const title = loadCodexThreadNames(opts.codexRoot ?? path.join(home, '.codex')).get(sessionId);
+    return title ? title.slice(0, TITLE_MAX_CHARS) : undefined;
+  }
+  if (agent === 'antigravity') {
+    return antigravitySessionTitle(sessionId, antigravityRoots);
+  }
+
+  const projectsRoot = opts.projectsRoot ?? path.join(home, '.claude', 'projects');
+  const transcript = findClaudeTranscript(sessionId, opts.workspace, projectsRoot);
+  if (transcript) {
+    const title = latestClaudeAiTitle(transcript) ?? firstClaudePromptTitle(transcript);
+    if (title) return title;
+  }
+  if (!agent) {
+    const codexTitle = loadCodexThreadNames(opts.codexRoot ?? path.join(home, '.codex')).get(sessionId);
+    if (codexTitle) return codexTitle.slice(0, TITLE_MAX_CHARS);
+    const agTitle = antigravitySessionTitle(sessionId, antigravityRoots);
+    if (agTitle) return agTitle;
+  }
+  return undefined;
+}
+
 export function sourceLabel(source: string): string {
   switch (source) {
     case 'claude-vscode':

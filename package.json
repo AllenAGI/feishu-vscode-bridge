@@ -2,7 +2,7 @@
   "name": "agent-feishu-bridge",
   "displayName": "Agent 飞书桥 (Feishu Bridge)",
   "description": "飞书 ↔ VS Code 双向通信：在飞书里派发 Agent 任务到 VS Code 工作区并实时回传状态；在 VS Code / 命令行把状态提醒推送到飞书。",
-  "version": "0.26.4",
+  "version": "0.26.13",
   "publisher": "allen-local",
   "license": "MIT",
   "engines": {

@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   adoptCard,
@@ -10,7 +11,6 @@ import {
   logCard,
   notifyCard,
   panelCard,
-  sanitizeFeishuMarkdown,
   sessionModeLabel,
   statusCard,
   statusMeta,
@@ -22,17 +22,22 @@ import {
 import { OpenApiTransport } from './feishuTransport.ts';
 import { startApiServer, type ApiServer } from './httpApi.ts';
 import {
+  codexSessionOrigin,
   findClaudeSession,
   findCodexSession,
   listClaudeSessions,
   listCodexSessions,
+  resolveSessionTitle,
   sourceLabel,
   type LocalSessionInfo,
+  type SessionTitleOptions,
 } from './localSessions.ts';
 import { MockTransport } from './mockTransport.ts';
+import { buildQuotaReport, fetchCapacity, type CapacityResult } from './quota.ts';
 import { resolveSessionAlias, type SessionAlias } from './sessionAliases.ts';
 import { TaskManager } from './taskManager.ts';
 import { rewriteLoopbackUrls, type MobileLanConfig } from './mobileLinks.ts';
+import { extractAssistantTexts, findReplyTranscriptPath, readNewTranscriptItems } from './replyWatcher.ts';
 import { TERMINAL_WORKSPACE_KEY, TERMINAL_WORKSPACE_NAME } from './types.ts';
 import type {
   AskInput,
@@ -54,12 +59,14 @@ import { byteLength, chunkText, ensureDirSync, firstLine, formatClock, formatDur
 import { normalizeVoiceCommand, transcribeAudioBuffer } from './voice.ts';
 import type { QuotedDeliveryRequest, QuotedDeliveryResult } from './types.ts';
 
-export const BRIDGE_VERSION = '0.26.4';
+export const BRIDGE_VERSION = '0.26.13';
 
-const AGENT_CHOICES = ['claude', 'codex', 'custom'];
+const AGENT_CHOICES = ['claude', 'codex', 'antigravity', 'custom'];
 
 export interface BridgeOptions {
   homeDir: string;
+  /** Real OS user home (~/.claude, ~/.codex, ~/.local/state/agent-brain); defaults to os.homedir(). */
+  userHomeDir?: string;
   getSettings: () => BridgeSettings;
   getWorkspaces: () => WorkspaceInfo[];
   log: (line: string) => void;
@@ -73,10 +80,16 @@ export interface BridgeOptions {
   deliverClaudeChat?: (request: QuotedDeliveryRequest) => Promise<QuotedDeliveryResult>;
   /** Override local voice transcription (tests). */
   transcribeAudio?: (audio: Buffer) => Promise<string>;
+  /** Override quota/capacity data source (tests). */
+  quotaProvider?: () => Promise<CapacityResult>;
+  /** Override session main-title lookup (tests). */
+  sessionTitleProvider?: (input: SessionTitleOptions) => string | undefined;
   /** True when hosted by the standalone daemon/sidecar process. */
   daemon?: boolean;
   /** Daemon mode: update the host's settings (POST /admin/settings). */
   onSettingsUpdate?: (settings: unknown) => Promise<void> | void;
+  /** Poll interval for VS Code chat intermediate-reply transcript watching (tests). */
+  replyWatchPollMs?: number;
 }
 
 interface QuotedContext {
@@ -92,6 +105,47 @@ interface QuotedContext {
   createdAt: number;
 }
 
+interface ReplyWatchTarget {
+  chatId: string;
+  messageId?: string;
+  threadId?: string;
+}
+
+interface ReplyWatchMessage {
+  receiveId: string;
+  receiveIdType: 'open_id' | 'chat_id' | 'user_id' | 'email';
+  messageId: string;
+}
+
+interface ReplyWatchPushed {
+  text: string;
+  normalized: string;
+  at: number;
+  messages: ReplyWatchMessage[];
+}
+
+interface ReplyWatch {
+  key: string;
+  workspace: string;
+  agent: string;
+  sessionId: string;
+  source: string;
+  transcriptPath?: string;
+  /** Byte offset already consumed; undefined until the transcript file first appears. */
+  offset?: number;
+  target: ReplyWatchTarget;
+  taskSummary: string;
+  prompt: string;
+  sessionTitle?: string;
+  startedAt: number;
+  lastActivityAt: number;
+  seenKeys: Set<string>;
+  pending: Array<{ key: string; text: string }>;
+  pushed: ReplyWatchPushed[];
+}
+
+const REPLY_WATCH_IDLE_MS = 2 * 3600 * 1000;
+
 class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -102,6 +156,7 @@ class ApiError extends Error {
 
 export class Bridge {
   homeDir: string;
+  userHomeDir: string;
   dataDir: string;
   tasks: TaskManager;
   transport: Transport | null = null;
@@ -120,6 +175,8 @@ export class Bridge {
   private cardLastUpdate = new Map<number, number>();
   private cardFlushing = new Set<number>();
   private cardDirty = new Set<number>();
+  private cardFlushRuns = new Map<number, Promise<void>>();
+  private cardInitRuns = new Map<number, Promise<void>>();
   private transportSignature = '';
   private apiPortRunning = 0;
   private apiPortRequested = 0;
@@ -145,10 +202,15 @@ export class Bridge {
   private asks = new Map<string, AskRecord>();
   private askWaiters = new Map<string, (status: 'answered' | 'timeout' | 'cancelled') => void>();
   private askTimers = new Map<string, NodeJS.Timeout>();
+  private sessionTitleCache = new Map<string, { value?: string; at: number }>();
+  private replyWatches = new Map<string, ReplyWatch>();
+  private replyWatchTimer: NodeJS.Timeout | undefined;
+  private replyWatchPolling = false;
 
   constructor(opts: BridgeOptions) {
     this.opts = opts;
     this.homeDir = opts.homeDir;
+    this.userHomeDir = opts.userHomeDir || os.homedir();
     this.dataDir = path.join(opts.homeDir, 'data');
     this.runtimeFile = path.join(opts.homeDir, 'runtime.json');
     this.notifyTargetsFile = path.join(this.dataDir, 'notify-targets.json');
@@ -213,8 +275,47 @@ export class Bridge {
     };
   }
 
+  /** Resolve (and briefly cache) the agent's own recognisable session title for card headers. */
+  private sessionTitleFor(sessionId?: string, workspace?: string, agent?: string): string | undefined {
+    const id = String(sessionId ?? '').trim();
+    if (!id) return undefined;
+    const key = `${agent ?? ''}|${workspace ?? ''}|${id}`;
+    const now = Date.now();
+    const cached = this.sessionTitleCache.get(key);
+    if (cached && now - cached.at < 5000) return cached.value;
+    let value: string | undefined;
+    try {
+      const input: SessionTitleOptions = { sessionId: id, workspace, agent, homeDir: this.userHomeDir };
+      value = this.opts.sessionTitleProvider
+        ? this.opts.sessionTitleProvider(input)
+        : resolveSessionTitle(input);
+    } catch {
+      value = undefined;
+    }
+    const cleaned = value ? String(value).replace(/\s+/g, ' ').trim() || undefined : undefined;
+    this.sessionTitleCache.set(key, { value: cleaned, at: now });
+    if (this.sessionTitleCache.size > 300) {
+      const oldest = [...this.sessionTitleCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (oldest) this.sessionTitleCache.delete(oldest[0]);
+    }
+    return cleaned;
+  }
+
+  private sessionTitleForTask(task: Task): string | undefined {
+    const id = task.sessionId || task.resumeSessionId || task.resumedSessionId;
+    return this.sessionTitleFor(id, task.workspace, task.agent);
+  }
+
   private renderTaskCard(task: Task, opts?: Parameters<typeof taskCard>[1]): object {
-    return taskCard(this.taskForCard(task), opts);
+    const sessionTitle = opts?.sessionTitle ?? this.sessionTitleForTask(task);
+    return taskCard(this.taskForCard(task), { ...opts, sessionTitle });
+  }
+
+  private renderAskCard(record: AskRecord): object {
+    return askCard({
+      ...record,
+      sessionTitle: this.sessionTitleFor(record.sessionId, record.workspace, record.agent),
+    });
   }
 
   private touch(): void {
@@ -433,6 +534,11 @@ export class Bridge {
     this.cardDirty.clear();
     for (const timer of this.askTimers.values()) clearTimeout(timer);
     this.askTimers.clear();
+    if (this.replyWatchTimer) {
+      clearInterval(this.replyWatchTimer);
+      this.replyWatchTimer = undefined;
+    }
+    this.replyWatches.clear();
     for (const [id, waiter] of [...this.askWaiters.entries()]) {
       this.askWaiters.delete(id);
       try {
@@ -724,6 +830,7 @@ export class Bridge {
       level?: 'info' | 'success' | 'error' | 'warning';
       taskSummary?: string;
       sessionId?: string;
+      sessionTitle?: string;
     },
     fileBaseName = 'notify',
   ): { cards: object[]; file?: { fileName: string; text: string } } {
@@ -732,7 +839,8 @@ export class Bridge {
     const rawBody = input.body ? redactSecrets(input.body).trim() : '';
     const summary = input.taskSummary ? redactSecrets(input.taskSummary).trim() : undefined;
     const sessionId = input.sessionId ? redactSecrets(input.sessionId).trim() : undefined;
-    if (!rawBody) return { cards: [notifyCard({ title, body: rawBody, level, taskSummary: summary, sessionId })] };
+    const sessionTitle = input.sessionTitle ? redactSecrets(input.sessionTitle).trim() : undefined;
+    if (!rawBody) return { cards: [notifyCard({ title, body: rawBody, level, taskSummary: summary, sessionId, sessionTitle })] };
     const MAX_CHUNK_BYTES = 9000;
     const MAX_PARTS = 4;
     if (byteLength(rawBody) > MAX_CHUNK_BYTES * MAX_PARTS) {
@@ -740,7 +848,7 @@ export class Bridge {
       const preview = this.cutByBytes(rawBody, 3200);
       const note = `\n\n> 内容较长（${byteLength(rawBody)} 字节 / ${rawBody.length} 字符），完整内容见下方文件 \`${fileName}\`。`;
       return {
-        cards: [notifyCard({ title, body: `${preview}${note}`, level, taskSummary: summary, sessionId })],
+        cards: [notifyCard({ title, body: `${preview}${note}`, level, taskSummary: summary, sessionId, sessionTitle })],
         file: { fileName, text: rawBody },
       };
     }
@@ -750,7 +858,7 @@ export class Bridge {
     while (queue.length && guard < 200) {
       guard += 1;
       const chunk = queue.shift() as string;
-      const card = notifyCard({ title, body: chunk, level, taskSummary: summary, sessionId });
+      const card = notifyCard({ title, body: chunk, level, taskSummary: summary, sessionId, sessionTitle });
       if (byteLength(JSON.stringify(card)) > 28500 && chunk.length > 1) {
         const half = chunkText(chunk, Math.max(512, Math.floor(byteLength(chunk) / 2)));
         queue.unshift(...half);
@@ -767,6 +875,7 @@ export class Bridge {
           level,
           taskSummary: summary,
           sessionId,
+          sessionTitle,
         }),
       ),
     };
@@ -831,6 +940,7 @@ export class Bridge {
     const workspacePath = rawWorkspace
       ? (this.resolveWorkspacePath(rawWorkspace) ?? (path.isAbsolute(rawWorkspace) ? path.resolve(rawWorkspace) : undefined))
       : undefined;
+    const stoppedWatch = this.stopReplyWatchForNotify(input, workspacePath);
     const configured = this.notificationTargets();
     const workspaceKey = rawWorkspace ? this.workspaceKeyForInput(rawWorkspace) : undefined;
     const targets = input.target
@@ -850,6 +960,11 @@ export class Bridge {
         level: input.level,
         taskSummary: input.taskSummary ? this.rewriteMobile(input.taskSummary) : input.taskSummary,
         sessionId: input.sessionId,
+        sessionTitle: this.sessionTitleFor(
+          input.sessionId,
+          workspacePath ?? (rawWorkspace && path.isAbsolute(rawWorkspace) ? path.resolve(rawWorkspace) : undefined),
+          input.agent,
+        ),
       },
       'notify',
     );
@@ -858,6 +973,13 @@ export class Bridge {
     const messageIds: string[] = [];
     let lastError: unknown;
     const transport = this.transport;
+    if (!existing && stoppedWatch) {
+      const duplicate = this.findMatchingPushedReply(stoppedWatch, input);
+      if (duplicate) {
+        const patched = await this.patchPushedReplyAsFinal(duplicate, payload, input, turnKey);
+        if (patched) return patched;
+      }
+    }
     if (existing && existing.messages.length && Date.now() - existing.updatedAt < 24 * 3600 * 1000) {
       // Same logical turn (hook re-fired / intermediate step): patch the existing card(s) in place
       // instead of sending another notification message.
@@ -962,6 +1084,7 @@ export class Bridge {
             `…（仅显示末尾预览，完整日志见附件）\n${tailText}`,
             undefined,
             `> 完整日志共 ${byteLength(text)} 字节，已作为文件 \`${fileName}\` 发送（如未收到，本地路径：\`${task.logFile}\`）。`,
+            this.sessionTitleForTask(task),
           ),
         ],
         file: { fileName, text },
@@ -970,7 +1093,9 @@ export class Bridge {
     const chunks = chunkText(text, MAX_CHUNK_BYTES);
     const n = chunks.length;
     return {
-      cards: chunks.map((chunk, i) => logCard(cardTask, chunk, n > 1 ? `第 ${i + 1}/${n} 段` : undefined)),
+      cards: chunks.map((chunk, i) =>
+        logCard(cardTask, chunk, n > 1 ? `第 ${i + 1}/${n} 段` : undefined, undefined, this.sessionTitleForTask(task)),
+      ),
     };
   }
 
@@ -1026,7 +1151,9 @@ export class Bridge {
       const chunks = chunkText(payload.file.text, 8000).slice(0, 12);
       for (let i = 0; i < chunks.length; i += 1) {
         try {
-          await replyCard(logCard(this.taskForCard(task), chunks[i], `完整日志 ${i + 1}/${chunks.length}`));
+          await replyCard(
+            logCard(this.taskForCard(task), chunks[i], `完整日志 ${i + 1}/${chunks.length}`, undefined, this.sessionTitleForTask(task)),
+          );
         } catch (error) {
           this.log(`发送日志回退分段失败：${error instanceof Error ? error.message : String(error)}`);
           break;
@@ -1069,14 +1196,27 @@ export class Bridge {
     if (this.closing) return;
     try {
       if (kind === 'created') {
-        await this.sendInitialCard(task);
+        const init = this.sendInitialCard(task);
+        this.cardInitRuns.set(task.id, init);
+        try {
+          await init;
+        } finally {
+          if (this.cardInitRuns.get(task.id) === init) this.cardInitRuns.delete(task.id);
+        }
       } else if (kind === 'started') {
         this.scheduleCardUpdate(task.id, true);
       } else if (kind === 'progress') {
         this.scheduleCardUpdate(task.id, false);
       } else if (kind === 'finished') {
         this.scheduleCardUpdate(task.id, true);
+        // Deliver the task result first; deferred choice cards (e.g. commit confirmation)
+        // are sent only after the result card/alert is on Feishu.
+        const init = this.cardInitRuns.get(task.id);
+        if (init) await init.catch(() => undefined);
+        this.scheduleCardUpdate(task.id, true);
+        await this.flushCard(task.id);
         await this.sendCompletionAlert(task);
+        await this.sendDeferredAsks(task);
       }
     } catch (error) {
       this.log(`任务 #${task.id} 卡片更新出错：${error instanceof Error ? error.message : String(error)}`);
@@ -1135,6 +1275,7 @@ export class Bridge {
         level: task.status === 'succeeded' ? 'success' : 'error',
         taskSummary: task.prompt,
         sessionId: task.sessionId,
+        sessionTitle: this.sessionTitleForTask(task),
       },
       `task-${task.id}-alert`,
     );
@@ -1260,9 +1401,10 @@ export class Bridge {
    * that delays the final card update by minutes.
    */
   private flushCard(taskId: number): Promise<void> {
-    if (this.cardFlushing.has(taskId)) {
+    const running = this.cardFlushRuns.get(taskId);
+    if (running) {
       this.cardDirty.add(taskId);
-      return Promise.resolve();
+      return running;
     }
     this.cardFlushing.add(taskId);
     const run = (async () => {
@@ -1278,8 +1420,10 @@ export class Bridge {
       } finally {
         this.cardFlushing.delete(taskId);
         this.cardDirty.delete(taskId);
+        this.cardFlushRuns.delete(taskId);
       }
     })();
+    this.cardFlushRuns.set(taskId, run);
     return run;
   }
 
@@ -1652,6 +1796,377 @@ export class Bridge {
     return this.quotedContexts.get(id);
   }
 
+  // ---------------------------------------------------------------------------
+  // Mid-turn reply forwarding (user asked via Feishu → every assistant text reply
+  // is pushed back to Feishu, not only the Stop-hook completion notification).
+
+  private replyWatchKey(agent: string, workspace: string, sessionId: string): string {
+    return `${String(agent || '').toLowerCase()}|${path.resolve(workspace)}|${String(sessionId || '').trim()}`;
+  }
+
+  private normalizeReplyText(text: string): string {
+    return this.rewriteMobile(String(text ?? '')).replace(/\s+/g, ' ').trim();
+  }
+
+  private replyWatchBaseline(ctx: QuotedContext): { transcriptPath?: string; offset?: number } {
+    const agent = String(ctx.agent || '').toLowerCase();
+    if (agent !== 'claude' && agent !== 'codex') return {};
+    const sessionId = String(ctx.sessionId || '').trim();
+    if (!sessionId) return {};
+    const transcriptPath = findReplyTranscriptPath(agent, sessionId, ctx.workspace, this.userHomeDir);
+    if (!transcriptPath) return {};
+    try {
+      return { transcriptPath, offset: fs.statSync(transcriptPath).size };
+    } catch {
+      return {};
+    }
+  }
+
+  private startReplyWatch(input: {
+    ctx: QuotedContext;
+    msg: IncomingMessage;
+    prompt: string;
+    source: string;
+    baseline: { transcriptPath?: string; offset?: number };
+  }): void {
+    const agent = String(input.ctx.agent || '').toLowerCase();
+    if (agent !== 'claude' && agent !== 'codex') return;
+    const sessionId = String(input.ctx.sessionId || '').trim();
+    if (!sessionId) return;
+    const workspace = this.resolveWorkspacePath(input.ctx.workspace) ?? path.resolve(input.ctx.workspace);
+    const key = this.replyWatchKey(agent, workspace, sessionId);
+    const target: ReplyWatchTarget = {
+      chatId: input.msg.chatId,
+      messageId: input.msg.messageId || undefined,
+      threadId: input.msg.threadId,
+    };
+    const existing = this.replyWatches.get(key);
+    if (existing) {
+      existing.target = target;
+      existing.taskSummary = input.prompt;
+      existing.prompt = input.prompt;
+      existing.lastActivityAt = Date.now();
+      existing.sessionTitle = this.sessionTitleFor(sessionId, workspace, agent);
+      if (!existing.transcriptPath && input.baseline.transcriptPath) {
+        existing.transcriptPath = input.baseline.transcriptPath;
+        existing.offset = input.baseline.offset;
+      }
+      this.log(`中间回复监听已续接：工作区 ${path.basename(workspace)} · 会话 ${sessionId.slice(0, 8)}…`);
+      return;
+    }
+    const watch: ReplyWatch = {
+      key,
+      workspace,
+      agent,
+      sessionId,
+      source: input.source || 'vscode',
+      transcriptPath: input.baseline.transcriptPath,
+      offset: input.baseline.transcriptPath ? input.baseline.offset : undefined,
+      target,
+      taskSummary: input.prompt,
+      prompt: input.prompt,
+      sessionTitle: this.sessionTitleFor(sessionId, workspace, agent),
+      startedAt: Date.now(),
+      lastActivityAt: Date.now(),
+      seenKeys: new Set(),
+      pending: [],
+      pushed: [],
+    };
+    this.replyWatches.set(key, watch);
+    this.ensureReplyWatchTimer();
+    this.log(
+      `开始监听中间回复：工作区 ${path.basename(workspace)} · 会话 ${sessionId.slice(0, 8)}… · ` +
+        `将把后续回复实时推回飞书`,
+    );
+  }
+
+  private ensureReplyWatchTimer(): void {
+    if (this.replyWatchTimer || this.closing) return;
+    const configured = Number(this.opts.replyWatchPollMs);
+    const interval = Number.isFinite(configured) && configured > 0 ? Math.max(25, configured) : 1000;
+    this.replyWatchTimer = setInterval(() => {
+      void this.pollReplyWatches();
+    }, interval);
+    this.replyWatchTimer.unref?.();
+  }
+
+  private stopReplyWatchTimerIfIdle(): void {
+    if (this.replyWatches.size || !this.replyWatchTimer) return;
+    clearInterval(this.replyWatchTimer);
+    this.replyWatchTimer = undefined;
+  }
+
+  async pollReplyWatches(): Promise<void> {
+    if (this.closing || !this.replyWatches.size) {
+      this.stopReplyWatchTimerIfIdle();
+      return;
+    }
+    // Sending a reply to Feishu can take longer than the 1s poll interval; never run
+    // overlapping poll cycles or the same pending text gets sent twice.
+    if (this.replyWatchPolling) return;
+    this.replyWatchPolling = true;
+    try {
+      for (const [key, watch] of [...this.replyWatches.entries()]) {
+        if (!this.replyWatches.has(key)) continue;
+        try {
+          await this.pollReplyWatch(watch);
+        } catch (error) {
+          this.log(`监听中间回复失败：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    } finally {
+      this.replyWatchPolling = false;
+      this.stopReplyWatchTimerIfIdle();
+    }
+  }
+
+  private async pollReplyWatch(watch: ReplyWatch): Promise<void> {
+    if (Date.now() - watch.lastActivityAt > REPLY_WATCH_IDLE_MS) {
+      this.replyWatches.delete(watch.key);
+      this.log(`中间回复监听超时结束：会话 ${watch.sessionId.slice(0, 8)}…`);
+      return;
+    }
+    if (!watch.transcriptPath) {
+      watch.transcriptPath = findReplyTranscriptPath(watch.agent, watch.sessionId, watch.workspace, this.userHomeDir);
+      if (!watch.transcriptPath) return;
+    }
+    let minTimestampMs: number | undefined;
+    let offset = watch.offset;
+    if (offset === undefined) {
+      // Transcript did not exist at delivery time: scan from the start but skip earlier history.
+      offset = 0;
+      minTimestampMs = watch.startedAt - 5000;
+    }
+    const chunk = readNewTranscriptItems(watch.transcriptPath, offset);
+    watch.offset = chunk.nextOffset;
+    if (chunk.items.length) watch.lastActivityAt = Date.now();
+    if (chunk.items.length) {
+      const now = Date.now();
+      for (const reply of extractAssistantTexts(watch.agent, chunk.items, minTimestampMs)) {
+        if (watch.seenKeys.has(reply.key)) continue;
+        watch.seenKeys.add(reply.key);
+        const normalized = this.normalizeReplyText(reply.text);
+        const duplicate =
+          watch.pending.some((item) => this.normalizeReplyText(item.text) === normalized) ||
+          watch.pushed.some((item) => item.normalized === normalized && now - item.at < 15 * 1000);
+        if (duplicate) continue;
+        watch.pending.push({ key: reply.key, text: reply.text });
+      }
+    }
+    await this.drainReplyWatchPending(watch);
+  }
+
+  private async drainReplyWatchPending(watch: ReplyWatch): Promise<void> {
+    while (watch.pending.length) {
+      if (this.replyWatches.get(watch.key) !== watch) return;
+      const item = watch.pending.shift() as { key: string; text: string };
+      const ok = await this.pushReplyWatchText(watch, item.text);
+      if (!ok) {
+        watch.pending.unshift(item);
+        break;
+      }
+    }
+  }
+
+  private async sendReplyWatchCard(target: ReplyWatchTarget, card: object): Promise<string | undefined> {
+    const transport = this.transport;
+    if (!transport || !this.isOnline()) return undefined;
+    try {
+      if (target.messageId) {
+        return await transport.replyCard(target.messageId, card, { replyInThread: Boolean(target.threadId) });
+      }
+      if (target.chatId) {
+        return await transport.sendCard({ receiveId: target.chatId, receiveIdType: 'chat_id' }, card);
+      }
+    } catch (error) {
+      this.log(`回复中间回复卡片失败，改为发到聊天：${error instanceof Error ? error.message : String(error)}`);
+      if (target.chatId) {
+        try {
+          return await transport.sendCard({ receiveId: target.chatId, receiveIdType: 'chat_id' }, card);
+        } catch (fallbackError) {
+          this.log(`补发中间回复卡片失败：${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`);
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private async pushReplyWatchText(watch: ReplyWatch, rawText: string): Promise<boolean> {
+    const transport = this.transport;
+    if (!transport || !this.isOnline()) return false;
+    const text = this.rewriteMobile(rawText.trim());
+    if (!text) return true;
+    const folder = path.basename(watch.workspace) || watch.workspace;
+    const agentLabel = watch.agent === 'codex' ? 'Codex' : 'Claude Code';
+    const sourceText = watch.source === 'terminal' ? '终端' : 'VS Code';
+    const sessionTitle = watch.sessionTitle ?? this.sessionTitleFor(watch.sessionId, watch.workspace, watch.agent);
+    const title = `${agentLabel} 中间回复 · ${folder}`;
+    const body = [
+      `**来源**：${sourceText}（中间回复）`,
+      '',
+      `**工作区**：\`${watch.workspace}\``,
+      '',
+      `**会话**：\`${watch.sessionId}\``,
+      '',
+      `**任务概述**：${watch.taskSummary}`,
+      '',
+      text,
+    ].join('\n');
+    const notifyInput: NotifyInput = {
+      title,
+      body,
+      level: 'info',
+      workspace: watch.workspace,
+      sessionId: watch.sessionId,
+      agent: watch.agent,
+      source: watch.source,
+      taskSummary: watch.taskSummary,
+    };
+    const payload = this.buildNotifyPayload(
+      { title, body, level: 'info', taskSummary: watch.taskSummary, sessionId: watch.sessionId, sessionTitle },
+      'reply',
+    );
+    const sent: ReplyWatchMessage[] = [];
+    for (const card of payload.cards) {
+      const id = await this.sendReplyWatchCard(watch.target, card);
+      if (id) sent.push({ receiveId: watch.target.chatId, receiveIdType: 'chat_id', messageId: id });
+    }
+    if (payload.file) {
+      try {
+        const fileId = transport.sendFile
+          ? await transport.sendFile(
+              { receiveId: watch.target.chatId, receiveIdType: 'chat_id' },
+              { buffer: Buffer.from(payload.file.text, 'utf8'), fileName: payload.file.fileName },
+            )
+          : undefined;
+        if (fileId) sent.push({ receiveId: watch.target.chatId, receiveIdType: 'chat_id', messageId: fileId });
+      } catch (error) {
+        this.log(`发送中间回复文件失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (!sent.length) {
+      this.log(`中间回复推送失败（暂时离线或发送出错），稍后重试：会话 ${watch.sessionId.slice(0, 8)}…`);
+      return false;
+    }
+    watch.pushed.push({
+      text,
+      normalized: this.normalizeReplyText(text),
+      at: Date.now(),
+      messages: sent,
+    });
+    this.registerQuotedContext(
+      sent.map((m) => m.messageId),
+      notifyInput,
+    );
+    this.log(
+      `已推送中间回复到飞书：工作区 ${folder} · 会话 ${watch.sessionId.slice(0, 8)}… · ${truncate(text.replace(/\s+/g, ' '), 100)}`,
+    );
+    return true;
+  }
+
+  private stopReplyWatchForNotify(input: NotifyInput, workspacePath?: string): ReplyWatch | undefined {
+    const sessionId = String(input.sessionId ?? '').trim();
+    if (!sessionId) return undefined;
+    const agent = String(input.agent ?? 'claude').trim().toLowerCase() || 'claude';
+    if (agent !== 'claude' && agent !== 'codex') return undefined;
+    const ws =
+      workspacePath ??
+      (String(input.workspace ?? '').trim()
+        ? (this.resolveWorkspacePath(String(input.workspace)) ?? path.resolve(String(input.workspace)))
+        : '');
+    if (!ws) return undefined;
+    const key = this.replyWatchKey(agent, ws, sessionId);
+    const watch = this.replyWatches.get(key);
+    if (!watch) return undefined;
+    const turnKey = String(input.turnKey ?? '').trim();
+    const title = String(input.title ?? '');
+    if (!turnKey && !/完成/.test(title)) return undefined;
+    this.replyWatches.delete(key);
+    this.stopReplyWatchTimerIfIdle();
+    return watch;
+  }
+
+  private findMatchingPushedReply(watch: ReplyWatch, input: NotifyInput): ReplyWatchPushed | undefined {
+    const bodyNorm = this.normalizeReplyText(String(input.body ?? ''));
+    if (!bodyNorm) return undefined;
+    for (let i = watch.pushed.length - 1; i >= 0; i -= 1) {
+      const pushed = watch.pushed[i];
+      if (pushed.normalized && bodyNorm.endsWith(pushed.normalized)) return pushed;
+    }
+    return undefined;
+  }
+
+  private async patchPushedReplyAsFinal(
+    pushed: ReplyWatchPushed,
+    payload: { cards: object[]; file?: { fileName: string; text: string } },
+    input: NotifyInput,
+    turnKey: string,
+  ): Promise<{ ok: true; messageId?: string; messageIds: string[]; updated: boolean } | undefined> {
+    const transport = this.transport;
+    if (!transport) return undefined;
+    const recorded: Array<ReplyWatchMessage> = [];
+    const messageIds: string[] = [];
+    for (let i = 0; i < payload.cards.length; i += 1) {
+      const existing = pushed.messages[i];
+      if (existing) {
+        try {
+          await transport.patchCard(existing.messageId, payload.cards[i]);
+          recorded.push(existing);
+          messageIds.push(existing.messageId);
+          continue;
+        } catch (error) {
+          this.log(`原地更新中间回复为完成卡片失败：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      const target = existing ?? pushed.messages[0];
+      if (!target) continue;
+      try {
+        const id = await transport.sendCard(
+          { receiveId: target.receiveId, receiveIdType: target.receiveIdType },
+          payload.cards[i],
+        );
+        if (id) {
+          const entry: ReplyWatchMessage = {
+            receiveId: target.receiveId,
+            receiveIdType: target.receiveIdType,
+            messageId: id,
+          };
+          recorded.push(entry);
+          messageIds.push(id);
+        }
+      } catch (error) {
+        this.log(`发送完成卡片失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (payload.file && pushed.messages[0]) {
+      const target = pushed.messages[0];
+      try {
+        const fileId = transport.sendFile
+          ? await transport.sendFile(
+              { receiveId: target.receiveId, receiveIdType: target.receiveIdType },
+              { buffer: Buffer.from(payload.file.text, 'utf8'), fileName: payload.file.fileName },
+            )
+          : undefined;
+        if (fileId) {
+          recorded.push({ receiveId: target.receiveId, receiveIdType: target.receiveIdType, messageId: fileId });
+          messageIds.push(fileId);
+        }
+      } catch (error) {
+        this.log(`发送完成文件失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (!messageIds.length) return undefined;
+    if (turnKey) {
+      this.notifyTurns.set(turnKey, { updatedAt: Date.now(), messages: recorded });
+      this.saveNotifyTurns();
+    }
+    this.registerQuotedContext(messageIds, input);
+    this.log(
+      `中间回复即最终回答，原地更新为完成卡片（未重复发送）：会话 ${String(input.sessionId ?? '').slice(0, 8)}…`,
+    );
+    return { ok: true, messageId: messageIds[0], messageIds, updated: true };
+  }
+
   private findSessionRedirect(
     sessionId: string | undefined,
     workspace: string,
@@ -1662,7 +2177,7 @@ export class Bridge {
     if (!id) return undefined;
     let alias: SessionAlias | undefined;
     try {
-      alias = resolveSessionAlias({ sessionId: id, workspace, agent, homeDir: this.homeDir });
+      alias = resolveSessionAlias({ sessionId: id, workspace, agent, homeDir: this.userHomeDir });
     } catch (error) {
       this.log(`查找会话切换失败：${error instanceof Error ? error.message : String(error)}`);
       return undefined;
@@ -1698,6 +2213,25 @@ export class Bridge {
         `（${path.basename(ctx.workspace)} · ${ctx.agent} · 同步 ${updated} 张卡片）`,
     );
     return alias;
+  }
+
+  /** Resolve a workspace's remembered session through switch aliases and persist the live successor. */
+  private refreshWorkspaceSessionAlias(scope: string, workspace: string, agent: string): string | undefined {
+    const remembered = this.tasks.getSessionId(scope, workspace, agent);
+    if (!remembered) return undefined;
+    const redirect = this.findSessionRedirect(
+      remembered,
+      workspace,
+      agent,
+      `工作区 ${path.basename(workspace)} 当前会话`,
+    );
+    if (!redirect) return remembered;
+    this.tasks.setSessionId(scope, workspace, agent, redirect.to);
+    this.log(
+      `已更新工作区会话映射：旧会话 ${remembered.slice(0, 8)}… → 新会话 ${redirect.to.slice(0, 8)}…` +
+        `（${path.basename(workspace)} · ${agent}）`,
+    );
+    return redirect.to;
   }
 
   // ---------------------------------------------------------------------------
@@ -1751,6 +2285,21 @@ export class Bridge {
                 messageId: String(m.messageId),
               }))
           : [];
+        const targets: AskRecord['targets'] = Array.isArray(value.targets)
+          ? value.targets
+              .filter(
+                (t: any) =>
+                  t &&
+                  typeof t.receiveId === 'string' &&
+                  t.receiveId &&
+                  ['open_id', 'chat_id', 'user_id', 'email'].includes(String(t.receiveIdType)),
+              )
+              .map((t: any) => ({
+                receiveId: String(t.receiveId),
+                receiveIdType: t.receiveIdType as AskRecord['messages'][number]['receiveIdType'],
+              }))
+          : undefined;
+        const timeoutSecondsRaw = Number(value.timeoutSeconds);
         this.asks.set(id, {
           id,
           question: typeof value.question === 'string' ? value.question : '',
@@ -1769,6 +2318,15 @@ export class Bridge {
           selected,
           answeredAt: typeof value.answeredAt === 'number' ? value.answeredAt : undefined,
           messages,
+          taskId: Number.isInteger(value.taskId) ? Number(value.taskId) : undefined,
+          targets: targets?.length ? targets : undefined,
+          timeoutSeconds:
+            Number.isFinite(timeoutSecondsRaw) && timeoutSecondsRaw > 0
+              ? Math.min(1800, Math.max(1, Math.round(timeoutSecondsRaw)))
+              : undefined,
+          deferUntilResult: value.deferUntilResult === true ? true : undefined,
+          followUpOnAnswer: value.followUpOnAnswer === true ? true : undefined,
+          followUpStarted: value.followUpStarted === true ? true : undefined,
         });
       }
     } catch {
@@ -1804,6 +2362,7 @@ export class Bridge {
       expiresAt: ask.expiresAt,
       answeredAt: ask.answeredAt,
       messageIds: ask.messages.map((m) => m.messageId),
+      ...(ask.deferUntilResult && !ask.messages.length ? { deferred: true } : {}),
     };
   }
 
@@ -1908,8 +2467,97 @@ export class Bridge {
     return targets;
   }
 
+  private async sendAskCardToTargets(record: AskRecord, targets: SendTarget[]): Promise<void> {
+    const transport = this.transport;
+    if (!transport || !this.isOnline()) throw new ApiError(503, this.notReadyReason());
+    const card = this.renderAskCard(record);
+    let lastError: unknown;
+    for (const target of targets) {
+      try {
+        const messageId = await transport.sendCard(target, card);
+        if (messageId) {
+          record.messages.push({
+            receiveId: target.receiveId,
+            receiveIdType: target.receiveIdType,
+            messageId,
+          });
+        }
+      } catch (error) {
+        lastError = error;
+        this.log(
+          `发送选择卡片 ${record.id} 到 ${target.receiveIdType}:${target.receiveId} 失败：${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    if (!record.messages.length) {
+      throw new ApiError(
+        502,
+        `发送选择卡片失败：${lastError instanceof Error ? lastError.message : String(lastError ?? '没有目标')}`,
+      );
+    }
+  }
+
+  private armAskTimeout(ask: AskRecord): void {
+    const existing = this.askTimers.get(ask.id);
+    if (existing) clearTimeout(existing);
+    const delay = Math.max(1, ask.expiresAt - Date.now());
+    const timer = setTimeout(() => this.expireAsk(ask.id), delay);
+    timer.unref?.();
+    this.askTimers.set(ask.id, timer);
+  }
+
+  /** Send deferred choice cards after the origin task's result card/alert has been delivered. */
+  private async sendDeferredAsks(task: Task): Promise<void> {
+    if (this.closing) return;
+    const deferred = [...this.asks.values()]
+      .filter(
+        (ask) =>
+          ask.deferUntilResult &&
+          ask.taskId === task.id &&
+          ask.status === 'pending' &&
+          ask.messages.length === 0,
+      )
+      .sort((a, b) => a.createdAt - b.createdAt);
+    if (!deferred.length) return;
+    if (task.status === 'stopped') {
+      for (const ask of deferred) {
+        ask.status = 'cancelled';
+        ask.followUpOnAnswer = false;
+        this.log(`任务 #${task.id} 已停止，取消延后选择卡片 ${ask.id}`);
+      }
+      this.saveAsks();
+      return;
+    }
+    if (!this.transport || !this.isOnline()) {
+      this.log(`任务 #${task.id} 已结束但飞书未连接，${deferred.length} 张延后选择卡片未发送`);
+      return;
+    }
+    for (const ask of deferred) {
+      try {
+        const timeoutSeconds = Math.max(1, Math.min(1800, Number(ask.timeoutSeconds) || 540));
+        ask.expiresAt = Date.now() + timeoutSeconds * 1000;
+        ask.followUpOnAnswer = true;
+        await this.sendAskCardToTargets(ask, ask.targets ?? []);
+        this.saveAsks();
+        this.log(
+          `已发送延后选择卡片 ${ask.id}（任务 #${task.id} 结果之后）：${truncate(ask.question, 120)} · 选项：` +
+            `${ask.options.map((option) => option.label).join(' / ')} · 截止 ${formatClock(ask.expiresAt)}`,
+        );
+        this.armAskTimeout(ask);
+      } catch (error) {
+        ask.status = 'expired';
+        this.saveAsks();
+        this.log(`发送延后选择卡片 ${ask.id} 失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
   /** Create and send a choice card; when wait is true, resolve once the user clicks an option or it times out. */
-  async ask(input: AskInput): Promise<{ ok: true; status?: 'answered' | 'timeout' | 'cancelled'; ask: AskSummary }> {
+  async ask(input: AskInput): Promise<{
+    ok: true;
+    status?: 'answered' | 'timeout' | 'cancelled' | 'deferred';
+    ask: AskSummary;
+  }> {
     if (!this.transport || !this.isOnline()) {
       throw new ApiError(503, this.notReadyReason());
     }
@@ -1943,6 +2591,9 @@ export class Bridge {
       );
     }
     const timeoutSeconds = Math.min(1800, Math.max(1, Math.round(Number(input.timeoutSeconds) || 540)));
+    const defer = input?.deferUntilResult === true;
+    const taskActive = Boolean(task && (task.status === 'running' || task.status === 'queued'));
+    const deferNow = defer && taskActive;
     const now = Date.now();
     const id = `ask_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const record: AskRecord = {
@@ -1965,40 +2616,40 @@ export class Bridge {
           ? taskOverview(task.prompt, 300)
           : undefined,
       createdAt: now,
-      expiresAt: now + timeoutSeconds * 1000,
+      expiresAt: deferNow ? 0 : now + timeoutSeconds * 1000,
       status: 'pending',
       messages: [],
+      taskId: task?.id,
+      targets: defer ? targets : undefined,
+      timeoutSeconds,
+      deferUntilResult: defer ? true : undefined,
+      followUpOnAnswer: defer && task ? true : undefined,
     };
     this.asks.set(id, record);
-    const card = askCard(record);
-    const transport = this.transport;
-    let lastError: unknown;
-    for (const target of targets) {
-      try {
-        const messageId = await transport.sendCard(target, card);
-        if (messageId) {
-          record.messages.push({
-            receiveId: target.receiveId,
-            receiveIdType: target.receiveIdType,
-            messageId,
-          });
-        }
-      } catch (error) {
-        lastError = error;
-        this.log(
-          `发送选择卡片 ${id} 到 ${target.receiveIdType}:${target.receiveId} 失败：${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
+    if (deferNow) {
+      this.saveAsks();
+      this.log(
+        `已登记延后选择卡片 ${id}（任务 #${task!.id} 结果发送后推送）：${truncate(record.question, 120)} · 选项：` +
+          `${record.options.map((option) => option.label).join(' / ')}`,
+      );
+      return { ok: true, status: 'deferred', ask: this.summarizeAsk(record) };
     }
-    if (!record.messages.length) {
+    try {
+      await this.sendAskCardToTargets(record, targets);
+    } catch (error) {
       this.asks.delete(id);
-      throw new ApiError(502, `发送选择卡片失败：${lastError instanceof Error ? lastError.message : String(lastError ?? '没有目标')}`);
+      throw error;
     }
     this.saveAsks();
     this.log(
       `已发送选择卡片 ${id}（${record.messages.length} 个目标）：${truncate(record.question, 120)} · 选项：` +
         `${record.options.map((option) => option.label).join(' / ')} · 截止 ${formatClock(record.expiresAt)}`,
     );
+    if (defer) {
+      // Task already finished before registration: send now, still allow click to continue the session.
+      this.armAskTimeout(record);
+      return { ok: true, status: 'deferred', ask: this.summarizeAsk(record) };
+    }
     if (input.wait === false) {
       return { ok: true, ask: this.summarizeAsk(record) };
     }
@@ -2026,7 +2677,7 @@ export class Bridge {
   private patchAskMirrors(ask: AskRecord, exceptMessageId?: string): void {
     const transport = this.transport;
     if (!transport || !this.isOnline()) return;
-    const card = askCard(ask);
+    const card = this.renderAskCard(ask);
     for (const item of ask.messages) {
       if (item.messageId === exceptMessageId) continue;
       void transport.patchCard(item.messageId, card).catch((error) => {
@@ -2090,13 +2741,66 @@ export class Bridge {
       operatorOpenId: action.operatorOpenId || undefined,
       at: now,
     };
+    if (ask.followUpOnAnswer && !ask.followUpStarted) ask.followUpStarted = true;
     this.saveAsks();
     this.log(
       `选择卡片已选择：${askId} · ${option.label}${action.operatorOpenId ? `（${action.operatorOpenId}）` : ''}`,
     );
     this.settleAsk(askId, 'answered');
     this.patchAskMirrors(ask, action.messageId);
+    if (ask.followUpOnAnswer && ask.followUpStarted) {
+      this.enqueueDeferredAskFollowUp(ask);
+    }
     return { ok: true, record: ask };
+  }
+
+  /**
+   * A deferred card (registered with --after-result) is answered after its origin
+   * task has already ended, so resume that task's session with a follow-up task
+   * carrying the selected option.
+   */
+  private enqueueDeferredAskFollowUp(ask: AskRecord): void {
+    const selected = ask.selected?.label || '';
+    if (!selected) return;
+    const origin = ask.taskId ? this.tasks.getTask(ask.taskId) : undefined;
+    const workspacePath = origin?.workspace || ask.workspace;
+    if (!workspacePath) {
+      this.log(`选择卡片 ${ask.id} 已选择，但缺少工作区，无法自动续接处理`);
+      return;
+    }
+    const chatTarget = ask.messages.find((m) => m.receiveIdType === 'chat_id');
+    const chatId = origin?.chatId || origin?.replyChatId || chatTarget?.receiveId;
+    const replyChatId = origin?.replyChatId || origin?.chatId || chatId;
+    const agent = ask.agent || origin?.agent || this.opts.getSettings().agent;
+    const sessionId = origin?.sessionId || ask.sessionId;
+    const prompt = [
+      `用户已在飞书选择卡片中选择：「${selected}」`,
+      `问题：${ask.question}`,
+      ...(ask.detail ? [`说明：${ask.detail}`] : []),
+      '请按这个选择继续完成上一轮任务，不要再次发起同一个选择卡片，完成后简要汇报结果。',
+    ].join('\n');
+    try {
+      const followup = this.tasks.enqueue({
+        prompt,
+        workspacePath,
+        workspaceKey: origin?.workspaceKey ?? this.workspaceKeyForInput(workspacePath),
+        agent,
+        source: 'feishu',
+        chatId,
+        scopeId: origin?.scopeId || chatId,
+        threadId: origin?.threadId,
+        replyChatId,
+        senderOpenId: ask.selected?.operatorOpenId || origin?.senderOpenId,
+        resumeSessionId: sessionId,
+        sessionSource: origin?.sessionSource,
+      });
+      this.log(
+        `选择卡片 ${ask.id} 已选择，自动续接任务 #${followup.id}` +
+          `（会话 ${sessionId ? `${sessionId.slice(0, 8)}…` : '新会话'}）：${truncate(selected, 80)}`,
+      );
+    } catch (error) {
+      this.log(`选择卡片 ${ask.id} 自动续接任务失败：${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   cancelAsk(askId: string): { ok: boolean; ask?: AskSummary; message?: string } {
@@ -2165,6 +2869,24 @@ export class Bridge {
       (w) => this.normalizeName(w.name).includes(targetNorm) || this.normalizeName(w.path).includes(targetNorm),
     );
     return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  private async buildQuotaCard(): Promise<object> {
+    let result: CapacityResult;
+    try {
+      result = this.opts.quotaProvider ? await this.opts.quotaProvider() : await fetchCapacity();
+    } catch (error) {
+      result = { error: error instanceof Error ? error.message : String(error) };
+    }
+    if (result.error || !result.data) {
+      return textCard(
+        '📊 Agent 剩余额度',
+        `读取额度信息失败：${truncate(redactSecrets(result.error || '未知错误'), 600)}\n\n请确认 WSL 中可运行 \`ai-capacity --json\`（或用环境变量 \`FEISHU_BRIDGE_CAPACITY_BIN\` 指定路径）。`,
+        'orange',
+      );
+    }
+    const report = buildQuotaReport(result.data);
+    return textCard('📊 Agent 剩余额度', report.text, report.hasLow ? 'orange' : 'blue');
   }
 
   private buildPanelCard(scope: string): object {
@@ -2254,6 +2976,16 @@ export class Bridge {
     );
     const resumeSessionId =
       rememberedSessionId && redirect ? redirect.to : rememberedSessionId;
+    if (redirect && rememberedSessionId) {
+      const mapScope = quoted.scopeId || quoted.chatId;
+      if (mapScope) {
+        try {
+          this.tasks.setSessionId(mapScope, quoted.workspace, quoted.agent, redirect.to);
+        } catch {
+          /* best-effort mapping refresh */
+        }
+      }
+    }
     return this.tasks.enqueue({
       prompt,
       workspacePath: quoted.workspace,
@@ -2270,11 +3002,45 @@ export class Bridge {
     });
   }
 
+  /** Correct older Codex cards whose VS Code chat session was recorded as terminal. */
+  private fixQuotedContextSource(ctx: QuotedContext): void {
+    if (!ctx.sessionId || ctx.agent.toLowerCase() !== 'codex') return;
+    if (ctx.source !== 'terminal' && ctx.source !== 'vscode' && ctx.source !== undefined) return;
+    let origin: 'vscode' | 'terminal' | undefined;
+    try {
+      origin = codexSessionOrigin(ctx.sessionId, { homeDir: this.userHomeDir });
+    } catch {
+      return;
+    }
+    if (!origin || origin === ctx.source) return;
+    const from = ctx.source;
+    const sessionId = ctx.sessionId;
+    let updated = 0;
+    for (const [id, item] of this.quotedContexts.entries()) {
+      if (
+        item.sessionId !== sessionId ||
+        item.workspace !== ctx.workspace ||
+        item.agent.toLowerCase() !== 'codex' ||
+        item.source !== from
+      ) {
+        continue;
+      }
+      this.quotedContexts.set(id, { ...item, source: origin });
+      updated += 1;
+    }
+    ctx.source = origin;
+    if (updated) this.saveQuotedContexts();
+    this.log(
+      `修正引用卡片来源：Codex 会话 ${sessionId.slice(0, 8)}… 实际为 ${origin === 'vscode' ? 'VS Code' : '终端'}` +
+        `（原记录 ${from ?? '未知'} · 同步 ${updated} 张卡片）`,
+    );
+  }
+
   /** Whether this quoted context (VS Code or terminal completion card) can be delivered into a live session. */
   private canDeliverQuotedContext(ctx: QuotedContext): boolean {
     if (!ctx.sessionId || !ctx.agent) return false;
     const agent = ctx.agent.toLowerCase();
-    if (ctx.source === 'vscode') return agent === 'claude' || agent === 'antigravity';
+    if (ctx.source === 'vscode') return agent === 'claude' || agent === 'antigravity' || agent === 'codex';
     if (ctx.source === 'terminal') return agent === 'claude' || agent === 'codex';
     return false;
   }
@@ -2303,11 +3069,22 @@ export class Bridge {
     const terminalSource = ctx.source === 'terminal';
     const agent = ctx.agent.toLowerCase();
     const agentLabel = agent === 'codex' ? 'Codex' : agent === 'antigravity' ? 'Antigravity' : 'Claude Code';
-    const vscodeChatLabel = agent === 'antigravity' ? 'VS Code Antigravity 聊天' : 'VS Code Claude 聊天';
+    const vscodeChatLabel =
+      agent === 'antigravity'
+        ? 'VS Code Antigravity 聊天'
+        : agent === 'codex'
+          ? 'VS Code Codex 聊天'
+          : 'VS Code Claude 聊天';
+    // Codex VS Code chat and terminal threads both accept `codex queue --thread`.
+    // Older extension builds only expose that path for source='terminal', so keep
+    // the transport source for Codex while logging/replying by the real ctx.source.
+    const deliverySource = agent === 'codex' ? 'terminal' : ctx.source;
     const redirectNote =
       ctx.redirectedFrom && ctx.sessionId && ctx.redirectedFrom !== ctx.sessionId
         ? `\n\n♻️ 旧会话 \`${ctx.redirectedFrom.slice(0, 8)}…\` 已因上下文切换转到新会话 \`${ctx.sessionId.slice(0, 8)}…\`，本条消息已自动投递到新会话。`
         : '';
+    const sessionTitle = this.sessionTitleFor(ctx.sessionId, ctx.workspace, ctx.agent);
+    const watchBaseline = this.replyWatchBaseline(ctx);
     let result: QuotedDeliveryResult;
     try {
       result = await deliver({
@@ -2315,7 +3092,7 @@ export class Bridge {
         sessionId: ctx.sessionId!,
         prompt,
         agent: ctx.agent,
-        source: ctx.source,
+        source: deliverySource,
       });
     } catch (error) {
       result = { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -2337,11 +3114,23 @@ export class Bridge {
             : `无法把消息投递到 **${wsLabel}** 的 ${vscodeChatLabel}：${reason}\n\n` +
               `**会话**：\`${ctx.sessionId}\`\n\n**任务概述**：${taskOverview(prompt, 300)}${redirectNote}\n\n将按原方式在后台续接会话执行，结果显示在这里的任务卡片。`,
           'orange',
+          sessionTitle,
         ),
       );
       return false;
     }
     const sessionShort = ctx.sessionId!.slice(0, 8);
+    this.startReplyWatch({
+      ctx,
+      msg,
+      prompt,
+      source: ctx.source || (terminalSource ? 'terminal' : 'vscode'),
+      baseline: watchBaseline,
+    });
+    const forwardNote =
+      agent === 'claude' || agent === 'codex'
+        ? '_该会话本轮后续的中间回复会实时推回飞书；整轮结束后 Stop Hook 还会补完成通知。_'
+        : '_本轮结束后 Stop Hook 会把结果通知推回飞书通知群。_';
     if (terminalSource) {
       this.log(
         `引用消息已投递到 ${agentLabel} 终端会话（${result.mode === 'terminal-input' ? '原终端会话' : '恢复终端'}）：工作区 ${wsLabel} · 会话 ${sessionShort}… · 问题：${truncate(prompt, 120)}`,
@@ -2349,13 +3138,11 @@ export class Bridge {
       const body =
         result.mode === 'terminal-input'
           ? `已在 **${wsLabel}** 正在运行的终端 ${agentLabel} 会话（♻️ 续接会话 \`${sessionShort}…\`，未新建会话）中投递这条消息，原终端会话会接收并继续对话。\n\n` +
-            `**任务概述**：${truncate(prompt, 500)}${redirectNote}\n\n` +
-            '_本轮结束后 Stop Hook 会把结果通知推回飞书通知群。_'
+            `**任务概述**：${truncate(prompt, 500)}${redirectNote}\n\n${forwardNote}`
           : `已在 **${wsLabel}** 的 VS Code 集成终端中恢复 ${agentLabel} 会话（♻️ 续接会话 \`${sessionShort}…\`，未新建会话）并发送这条消息，\n` +
             `可直接在终端里的会话查看并交互。\n\n` +
-            `**任务概述**：${truncate(prompt, 500)}${redirectNote}\n\n` +
-            '_本轮结束后 Stop Hook 会把结果通知推回飞书通知群。_';
-      await this.reply(msg, textCard('💻 已投递到终端会话', body, 'green'));
+            `**任务概述**：${truncate(prompt, 500)}${redirectNote}\n\n${forwardNote}`;
+      await this.reply(msg, textCard('💻 已投递到终端会话', body, 'green', sessionTitle));
       return true;
     }
     this.log(
@@ -2367,9 +3154,9 @@ export class Bridge {
         `💻 已投递到 ${vscodeChatLabel}`,
         `已把这条消息发送到 **${wsLabel}** 的 ${vscodeChatLabel}界面（♻️ 续接会话 \`${sessionShort}…\`，未新建会话）` +
           `${result.mode === 'panel-opened' ? '，并已打开该会话' : ''}，可在 ${vscodeChatLabel}窗口直接查看并继续交互。\n\n` +
-          `**任务概述**：${truncate(prompt, 500)}${redirectNote}\n\n` +
-          `_本轮结束后 ${agentLabel} Stop Hook 会把结果通知推回飞书通知群。_`,
+          `**任务概述**：${truncate(prompt, 500)}${redirectNote}\n\n${forwardNote}`,
         'green',
+        sessionTitle,
       ),
     );
     return true;
@@ -2429,8 +3216,32 @@ export class Bridge {
           `**会话**：${sessionModeLabel(followup)}\n\n` +
           `**任务概述**：${taskOverview(quoted.prompt, 200)}\n\n**本次任务**：${taskOverview(followup.prompt, 200)}`,
         'blue',
+        this.sessionTitleForTask(quoted),
       ),
     );
+  }
+
+  /**
+   * Explicit Side question trigger: `/btw <question>` or `btw <question>` (BTW also
+   * accepts `:` / `：` / `,` / `，` after it). Ordinary messages never become side questions.
+   */
+  private sideQuestionFromText(text: string): { explicit: true; question: string } | null {
+    const raw = String(text ?? '').trim();
+    const match = /^(?:\/btw|btw)(?=$|[\s:：,，;；—–-])/i.exec(raw);
+    if (!match) return null;
+    const question = raw.slice(match[0].length).replace(/^[\s:：,，;；—–-]+/, '').trim();
+    return { explicit: true, question };
+  }
+
+  /** Whether a mid-task message asks for progress/status (answered as a read-only Side chat instead of queueing). */
+  private isProgressQuestion(text: string): boolean {
+    const s = String(text ?? '').trim();
+    if (!s || s.length > 160 || s.startsWith('/')) return false;
+    if (/^(?:现在|目前|当前|最新)?(?:的)?(?:进度|状态|进展|情况|结果)[?？!！。]*$/.test(s)) return true;
+    const topic =
+      /(?:进度|进展|做到哪|到哪一步|跑到哪|跑完|完成|结束|有结果|结果|怎么样|啥情况|什么情况|状态|还要多久|还剩|多少轮|第几轮|卡住|还在跑|进行到)/;
+    const ask = /(?:[?？]|吗|呢|么|没(?:有)?$|怎么样|如何|多少|几轮|第几|多久|啥|什么|是否|有没有|到哪|什么时候)/;
+    return topic.test(s) && ask.test(s);
   }
 
   /** The task currently running in this chat / topic scope (for side questions). */
@@ -2454,15 +3265,24 @@ export class Bridge {
   private async handleSideQuestion(msg: IncomingMessage, question: string, task: Task): Promise<void> {
     if (this.closing) return;
     const parent = this.tasks.getTask(task.id) ?? task;
-    const progress = parent.progress
-      ? `\n\n**当前进度**：${truncate(this.rewriteMobile(parent.progress), 300)}`
+    const recentSteps = Array.isArray(parent.steps) && parent.steps.length
+      ? '\n\n**最近步骤**：\n' +
+        parent.steps
+          .slice(-4)
+          .map((step) => `- ${truncate(this.rewriteMobile(step).replace(/\s+/g, ' ').trim(), 180)}`)
+          .join('\n')
       : '';
+    const progress = parent.progress
+      ? `\n\n**当前进度**：${truncate(this.rewriteMobile(parent.progress), 300)}${recentSteps}`
+      : recentSteps;
+    const sessionTitle = this.sessionTitleForTask(parent);
     const ackCard = textCard(
       `💬 Side question · 任务 #${parent.id} 继续运行`,
       `主任务 #${parent.id} 仍在运行，不会被这条消息打断；正在只读回答…\n\n` +
         `**会话**：${sessionModeLabel(parent)}\n\n` +
         `**任务概述**：${taskOverview(parent.prompt, 200)}\n\n**问题**：${truncate(question, 500)}${progress}`,
       'blue',
+      sessionTitle,
     );
     const ackMessageId = await this.reply(msg, ackCard);
     void (async () => {
@@ -2478,20 +3298,24 @@ export class Bridge {
         latest?.status === 'running'
           ? `主任务 #${parent.id} 仍在运行。`
           : `主任务 #${parent.id} 当前状态：${latest?.status ?? '已结束'}。`;
-      const overviewLine = `**会话**：${sessionModeLabel(parent)}\n\n**任务概述**：${taskOverview(parent.prompt, 200)}\n\n`;
+      const latestProgress = latest?.progress
+        ? `\n\n**当前进度**：${truncate(this.rewriteMobile(latest.progress), 300)}`
+        : '';
+      const overviewLine = `**会话**：${sessionModeLabel(parent)}\n\n**任务概述**：${taskOverview(parent.prompt, 200)}\n\n${stateLine}${latestProgress}\n\n`;
       const body = result.ok
-        ? `${overviewLine}${stateLine}\n\n**Side question 回答**：\n${truncate(
-            sanitizeFeishuMarkdown(this.rewriteMobile(result.text.trim())),
+        ? `${overviewLine}**Side question 回答**：\n${truncate(
+            this.rewriteMobile(result.text.trim()),
             3500,
           )}`
-        : `${overviewLine}${stateLine}\n\n**Side question 失败**：${truncate(
-            sanitizeFeishuMarkdown(this.rewriteMobile((result.error || result.text || '未知错误').trim())),
+        : `${overviewLine}**Side question 失败**：${truncate(
+            this.rewriteMobile((result.error || result.text || '未知错误').trim()),
             1200,
           )}`;
       const finalCard = textCard(
         result.ok ? `💬 Side question 回答 · 任务 #${parent.id}` : `⚠️ Side question 失败 · 任务 #${parent.id}`,
         body,
         result.ok ? 'green' : 'orange',
+        sessionTitle,
       );
       const transport = this.transport;
       if (!transport || !this.isOnline()) return;
@@ -2529,7 +3353,10 @@ export class Bridge {
     }
     const quotedTask = this.taskForQuotedMessage(normalized.quotedMessageId);
     const quotedContext = quotedTask ? undefined : this.quotedContextForMessage(normalized.quotedMessageId);
-    if (quotedContext) this.redirectQuotedContextIfSwitched(quotedContext);
+    if (quotedContext) {
+      this.redirectQuotedContextIfSwitched(quotedContext);
+      this.fixQuotedContextSource(quotedContext);
+    }
     if (normalized.chatType !== 'p2p') {
       if (!settings.allowGroupChats) return;
       // Quoting a task / terminal-session message is an explicit directed action, allowed without @mention.
@@ -2605,11 +3432,52 @@ export class Bridge {
     quotedTask?: Task,
     quotedContext?: QuotedContext,
   ): Promise<void> {
+    const scope = this.scopeOf(msg);
+    const sideQuestion = this.sideQuestionFromText(text);
+    if (sideQuestion) {
+      if (quotedTask) {
+        const mismatch = this.workspaceMismatch(msg, quotedTask.workspace, quotedTask.workspaceKey);
+        if (mismatch) {
+          await this.replyWorkspaceMismatch(msg, quotedTask.workspace, mismatch);
+          return;
+        }
+      }
+      if (!sideQuestion.question) {
+        await this.reply(
+          msg,
+          textCard(
+            '💬 Side question 用法',
+            '写 `/btw <问题>` 或 `btw <问题>` 可以在任务继续运行时只读提问；询问进度/状态（如「进度怎么样」「跑完了么」）会自动走 Side question 并返回当前进度；其他普通消息会进入任务排队。',
+            'blue',
+          ),
+        );
+        return;
+      }
+      const target = quotedTask
+        ? quotedTask.status === 'running'
+          ? quotedTask
+          : undefined
+        : this.runningTaskForChat(msg, scope);
+      if (!target) {
+        await this.reply(
+          msg,
+          textCard(
+            '💬 没有运行中的任务',
+            quotedTask
+              ? `任务 #${quotedTask.id} 当前状态是 **${quotedTask.status}**，不是运行中；如需继续该会话请引用任务卡片直接发消息（会进入任务排队）。`
+              : '当前聊天没有运行中的任务；直接发消息即可派发任务，任务运行中才可用 `/btw <问题>` 做只读 Side question。',
+            'orange',
+          ),
+        );
+        return;
+      }
+      await this.handleSideQuestion(msg, sideQuestion.question, target);
+      return;
+    }
     if (text.startsWith('/')) {
       await this.handleCommand(msg, text, quotedTask, quotedContext);
       return;
     }
-    const scope = this.scopeOf(msg);
     if (quotedTask) {
       const mismatch = this.workspaceMismatch(msg, quotedTask.workspace, quotedTask.workspaceKey);
       if (mismatch) {
@@ -2623,6 +3491,10 @@ export class Bridge {
         controlCommands.some((c) => natural === c || natural.startsWith(`${c} `))
       ) {
         await this.handleCommand(msg, natural, quotedTask);
+        return;
+      }
+      if (quotedTask.status === 'running' && this.isProgressQuestion(text)) {
+        await this.handleSideQuestion(msg, text, quotedTask);
         return;
       }
       const followup = this.enqueueQuotedFollowup(quotedTask, text, msg);
@@ -2672,7 +3544,7 @@ export class Bridge {
         return;
       }
     }
-    // Bare names: send `codex` / `claude` / `custom` or a workspace name to switch.
+    // Bare names: send `codex` / `claude` / `antigravity` / `custom` or a workspace name to switch.
     const lower = text.trim().toLowerCase();
     const agentAlias =
       lower === 'claude code' || lower === 'claude-code'
@@ -2703,13 +3575,18 @@ export class Bridge {
         return;
       }
     }
-    // If this chat already has a running task, ordinary text is a side question:
-    // it must not interrupt the task and must not queue as a new task.
-    const runningTask = this.runningTaskForChat(msg, scope);
-    if (runningTask) {
-      await this.handleSideQuestion(msg, text, runningTask);
-      return;
+    // Mid-task progress/status questions are answered as a read-only Side chat and
+    // pushed back to Feishu (the running task keeps going). Other ordinary text joins
+    // the normal task queue; `/btw` always forces a Side question.
+    if (this.isProgressQuestion(text)) {
+      const running = this.runningTaskForChat(msg, scope);
+      if (running) {
+        await this.handleSideQuestion(msg, text, running);
+        return;
+      }
     }
+    // Ordinary text while a task is running (or queued) joins the normal task queue
+    // for this chat/session.
     const workspace = this.resolveChatWorkspace(scope);
     if (!workspace) {
       await this.reply(
@@ -2722,11 +3599,16 @@ export class Bridge {
       );
       return;
     }
+    const agent = this.currentAgent(scope);
+    // Normal messages reuse the remembered workspace session; if that session was
+    // auto-switched after a context overflow, follow the alias to its live successor
+    // instead of resuming the blocked old transcript.
+    this.refreshWorkspaceSessionAlias(scope, workspace.path, agent);
     this.tasks.enqueue({
       prompt: text,
       workspacePath: workspace.path,
       workspaceKey: this.workspaceKey(workspace),
-      agent: this.currentAgent(scope),
+      agent,
       source: 'feishu',
       chatId: msg.chatId,
       scopeId: scope,
@@ -2781,6 +3663,10 @@ export class Bridge {
       '/诊断': '/doctor',
       '/差异': '/diff',
       '/变更': '/diff',
+      '/额度': '/quota',
+      '/余量': '/quota',
+      '/用量': '/quota',
+      '/quota': '/quota',
     };
     const normalizedCmd = aliases[cmd] ?? cmd;
 
@@ -2867,11 +3753,16 @@ export class Bridge {
                 `**任务概述**：${taskOverview(ctx.taskSummary || ctx.title || '（未知）', 300)}\n\n` +
                 '引用这张卡片发文字即可续接该会话；`/new` 可清除会话记忆。',
               'blue',
+              this.sessionTitleFor(ctx.sessionId, ctx.workspace, ctx.agent),
             ),
           );
           return;
         }
         await this.reply(msg, statusCard(this.statusCardInfo(scope)));
+        return;
+      }
+      case '/quota': {
+        await this.reply(msg, await this.buildQuotaCard());
         return;
       }
       case '/new': {
@@ -3143,7 +4034,7 @@ export class Bridge {
         }
         const agent = arg.toLowerCase();
         if (!AGENT_CHOICES.includes(agent)) {
-          await this.reply(msg, textCard('❌ 不支持的 Agent', '可选：`claude`、`codex`、`custom`', 'orange'));
+          await this.reply(msg, textCard('❌ 不支持的 Agent', '可选：`claude`、`codex`、`antigravity`、`custom`', 'orange'));
           return;
         }
         this.setChatAgent(scope, agent);
@@ -3192,13 +4083,14 @@ export class Bridge {
           }
           const r = this.stopTask(id);
           const stopped = this.tasks.getTask(id);
+          const stoppedTitle = stopped ? this.sessionTitleForTask(stopped) : undefined;
           const overview = stopped
             ? `\n\n**会话**：${sessionModeLabel(stopped)}\n\n**任务概述**：${taskOverview(stopped.prompt, 300)}`
             : '';
           if (!r.ok) {
-            await this.reply(msg, textCard('⚠️ 无法停止', `${r.message}${overview}`, 'orange'));
+            await this.reply(msg, textCard('⚠️ 无法停止', `${r.message}${overview}`, 'orange', stoppedTitle));
           } else {
-            await this.reply(msg, textCard('⏹ 停止任务', `${r.message}${overview}`, 'grey'));
+            await this.reply(msg, textCard('⏹ 停止任务', `${r.message}${overview}`, 'grey', stoppedTitle));
           }
         } else {
           const activeBefore = this.tasks.tasks.filter((t) => t.status === 'running' || t.status === 'queued');
@@ -3276,7 +4168,7 @@ export class Bridge {
         Number(value.index),
         action,
       );
-      const card = result.record ? askCard(result.record) : undefined;
+      const card = result.record ? this.renderAskCard(result.record) : undefined;
       if (!result.ok) {
         return {
           toast: { type: 'warning', content: result.message ?? '无法选择' },
@@ -3286,6 +4178,12 @@ export class Bridge {
       return {
         toast: { type: 'success', content: `已选择：${result.record!.selected!.label}` },
         card: { type: 'raw', data: card! },
+      };
+    }
+    if (act === 'quota') {
+      return {
+        toast: { type: 'success', content: '已刷新额度' },
+        card: { type: 'raw', data: await this.buildQuotaCard() },
       };
     }
     if (act === 'panel') {

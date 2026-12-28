@@ -210,7 +210,7 @@ export interface NotifyInput {
   workspace?: string;
   /** Agent session id for the message this notification came from (lets a quoted card continue the session). */
   sessionId?: string;
-  /** Agent name for the notification context (claude / codex / custom). */
+  /** Agent name for the notification context (claude / codex / antigravity / custom). */
   agent?: string;
   /** Where the notification came from (terminal / vscode / cli …). */
   source?: string;
@@ -261,6 +261,18 @@ export interface AskRecord {
     receiveIdType: 'open_id' | 'chat_id' | 'user_id' | 'email';
     messageId: string;
   }>;
+  /** Origin task id for deferred (after-result) asks and answer follow-ups. */
+  taskId?: number;
+  /** Card targets resolved at registration for deferred asks. */
+  targets?: SendTarget[];
+  /** Wait timeout in seconds, applied when a deferred card is actually sent. */
+  timeoutSeconds?: number;
+  /** Send the card only after the origin task's result has been delivered. */
+  deferUntilResult?: boolean;
+  /** On answer, resume the origin task's session via a follow-up task. */
+  followUpOnAnswer?: boolean;
+  /** Guard so one answer only creates one follow-up task. */
+  followUpStarted?: boolean;
 }
 
 export interface AskInput {
@@ -280,6 +292,12 @@ export interface AskInput {
   timeoutSeconds?: number;
   /** false = return the ask id immediately without waiting for a click. */
   wait?: boolean;
+  /**
+   * Defer sending the choice card until the origin task's result has been sent.
+   * Returns immediately; after the user clicks, the bridge resumes the origin
+   * task's session with the selected option as a follow-up task.
+   */
+  deferUntilResult?: boolean;
 }
 
 export interface AskSummary {
@@ -299,6 +317,8 @@ export interface AskSummary {
   expiresAt: number;
   answeredAt?: number;
   messageIds: string[];
+  /** True while a deferred card is registered but not yet sent. */
+  deferred?: boolean;
 }
 
 export const DEFAULT_SETTINGS: BridgeSettings = {

@@ -3,7 +3,7 @@
 **Last updated:** 2026-12-28
 **Owner:** allen
 **Current phase:** Active
-**Current focus:** 修复中间回复重复推送（v0.26.13）
+**Current focus:** 上下文切换后新会话结果回传飞书（v0.26.16）
 
 This is the **project-local** handoff state. Global shared rules, cross-project decisions/lessons and the skill hub live under `~/.agents/brain/` (read `~/.agents/brain/AGENTS.md` first). Read this file at session start and append a handoff at session end with `brain handoff --project . --agent <name> --did "..." --next "..."`.
 
@@ -447,3 +447,46 @@ This is the **project-local** handoff state. Global shared rules, cross-project 
 - Did: 修复 v0.26.13 中间回复重复推送：根因是 pollReplyWatches 用 1s setInterval 调异步轮询且无互斥，飞书发送 >1s 时下一 tick 重入把同一条 pending 文本连续发两次；现增加 replyWatchPolling 防重入、pending 发送前先出队失败再入队、规范化文本 15 秒去重；新增慢发送重叠轮询+重复文本测试；typecheck/build 通过，npm test 104/105（唯一失败为既有 quota 日期敏感测试）；版本 0.26.13，dist/daemon.js 已热拷；同时保留其它会话 v0.26.12 改动。
 - Next: 1) 本任务 #111 结束后确认 daemon 热重启到 0.26.13；2) legbot 工作区下一次引用会话中间回复确认每条只推送一次；3) 工作区含 v0.26.5–v0.26.13 未提交改动，按提交确认卡片处理。
 - Blocker: 既有 quota 日期敏感测试失败；daemon 需当前任务空闲后热重启
+
+### 2026-12-28 · claude
+- Did: 按飞书选择卡片点选，已提交并推送 v0.26.5–v0.26.12 到 origin/main（commit 57cce4b）
+- Next: 1) 本任务结束后确认 daemon 热重启到 0.26.12；2) 飞书 /panel 验证 multi_agent_cooperation 工作区与 antigravity Agent 按钮
+
+### 2026-12-28 · claude
+- Did: 排查用户反馈 /panel 仍无 antigravity：代码已部署到已安装扩展 dist/daemon.js，但运行中 daemon 仍是 0.26.11（任务连续排队，扩展热重启只在 running+queued=0 时触发）；已挂后台脚本 /tmp/fb-restart-when-idle.sh，空闲 8 秒仍未自动重启则手动拉起 0.26.12
+- Next: 本任务结束后约 10 秒确认 runtime.json version=0.26.12；飞书 /panel 验证 antigravity 按钮与 multi_agent_cooperation 工作区
+
+### 2026-12-28 · claude
+- Did: 定位并修复 GitHub Actions 失败（v0.26.14）：推送 57cce4b 后 CI run 52296244150 build job 在 npm test 失败（typecheck/build 通过）；根因是既有 quota 测试 fixture 固定 2026-12-27 却在 /quota 卡片断言「重置 今天 14:30」，而 Bridge 用真实 Date.now()，跨日到 12-28 后变成「昨天」。给 CapacityResult 增加可选 now，Bridge.buildQuotaCard 透传 result.now（默认 Date.now()），quota 测试 quotaProvider 返回固定 now；本地 npm test 105/105 全过；README 更新；版本 0.26.14，dist/daemon.js 已热拷。
+- Next: 1) 按提交确认卡片选择提交并推送 v0.26.14 修复，等待 GitHub Actions 重新跑绿；2) 工作区仅剩 .context/PROJECT_STATE.md 更新与版本修复待提交；3) 若 CI 仍失败需查看 GitHub Actions 日志确认其他失败项。
+- Blocker: 无代码阻塞；需要提交并推送才能在 GitHub 上重新触发 CI
+
+### 2026-12-28 · claude
+- Did: 修复引用「💻 已投递到 …」确认卡后回落旧会话的问题（v0.26.15）：tryDeliverQuotedContextToVsCodeChat 成功投递到 VS Code/终端后把回复卡片 messageId 登记为对应会话的 quotedContext（rememberDeliveryReplyContext），以后引用该确认卡会按原工作区/Agent/会话继续投递，不再走当前聊天默认 Agent 的旧会话；README 更新、新增测试；typecheck/build 通过，npm test 106/106，dist/daemon.js 已热拷（空闲后生效）
+- Next: 任务 #120 结束后确认 daemon 重启到 0.26.15；飞书里引用新的「已投递到 VS Code Codex 聊天」卡片发消息验证继续同一 Codex 会话；旧确认卡无法回溯登记，需引用新卡或完成通知卡
+
+### 2026-12-28 · claude
+- Did: 排查 legbot 最新 Codex 会话（01a2bcb2 · Fix plane05 vertical drift）自行停止：04:54:44 本地 VS Code 窗口被关闭/重载（旧 server log 04:54:48/49 客户端 graceful 断开，新日志目录 04:54:59），导致运行中的 Codex turn 被 abort（turn_aborted reason=interrupted，sleep 被打断），同时 cross-adaptive-1 仿真在 04:55:07 收到 SIGINT，task_manager_node exit -2；另发现 05:48 引用的「跑完了么」经 codex queue 写入 queue_1.sqlite 后仍未被消费（线程未在活动 Codex 会话中加载）
+- Next: 如需继续：在 VS Code Codex 会话里重新打开 thread 01a2bcb2 或重发消息（队列里还有一条未消费的「跑完了么」）；如需我可清理该队列项或重跑 cross-adaptive-1
+
+### 2026-12-28 · claude
+- Did: 修复上下文阈值自动切换后新会话结果不回传飞书（v0.26.16）：根因是 TaskManager 把旧 claude 的 hook-stop result（Operation stopped by hook…）当成最终结果，同时 brain agent-run 原地重启的新会话输出纯文本而非 stream-json，没被收集；agentParsers 新增 hook_stop 识别（stopped_by_hook/Operation stopped by hook），TaskManager 收到后清空结果、保留运行并记录切换进度，收集后续非 JSON 纯文本（兼容后续 stream-json result）作为最终结果；localSessions 标题兜底跳过「你是接手…会话」handoff 引导词；新增 parser + TaskManager 切换测试，typecheck/build 通过，npm test 107/107；README/版本 0.26.16；dist/daemon.js 已热拷。
+- Next: 1) 本任务 #146 与排队 #147 结束后确认 daemon 热重启到 0.26.16；2) 下次任务触发上下文自动切换后确认飞书任务卡最终显示新会话总结而不是 Operation stopped by hook；3) 工作区含 v0.26.14–v0.26.16 等未提交改动，按提交确认卡片处理。
+- Blocker: 需要 daemon 空闲热重启生效；已发生的 #143/#144 旧卡片不会自动回填
+
+### 2026-12-28 · claude
+- Did: (auto) 会话因上下文过长切换：claude → claude（约 730617 tokens，阈值 600000）
+- Next: 读取 PROJECT_STATE.md 与最近交接，继续未完成的任务（新会话）。
+- Blocker: context length: 730617 tokens (threshold 600000) (auto)
+
+### 2026-12-28 · claude
+- Did: 上下文切换后续接任务 #146：核对 v0.26.16 改动完整、dist/daemon.js 与扩展目录热拷一致（md5 相同）；复跑 npm test 107/107 与 npm run typecheck 均通过；确认提交确认卡片 ask_my85unzi_1f4cfc 已由旧会话登记，未重复发起。本会话以新会话纯文本输出方式结束，任务 #146 结束后队列 #147 继续运行，期间 daemon 仍为 0.26.15，空闲后热重启到 0.26.16。
+- Next: 1) 任务 #146（本会话结束后）与 #147 跑完后确认 daemon 已热重启为 0.26.16；2) 下一次任务触发上下文自动切换后，确认飞书任务卡最终展示新会话总结而非 Operation stopped by hook；3) 跟进提交确认卡片 ask_my85unzi_1f4cfc 的点选结果（提交并推送 / 仅提交 / 暂不提交）。
+
+### 2026-12-28 · claude
+- Did: 实现提交确认选择卡片永不过期（v0.26.17）：新增 core/askPolicy.ts 统一识别提交确认问题；CLI 与 Bridge 强制 timeoutSeconds=0/expiresAt=0（卡片不显示截止），支持 ask --timeout 0；daemon 重启后保留已发出的不过期提交卡片 pending 可点击并自动续接；新增 CLI/延迟提交/重启保留测试，npm test 108/108、typecheck、build 通过；dist/daemon.js 与 dist/cli.js 已构建并热拷 daemon 到扩展目录。
+- Next: 1) 任务空闲后确认 daemon 热重启到 0.26.17；2) 确认已在飞书发出的提交确认卡片不再显示截止且重启后仍可点击；3) 工作区 v0.26.13–v0.26.17 改动待提交确认卡片点选。
+
+### 2026-12-28 · claude
+- Did: 补充 v0.26.17：daemon 重启加载已发出的不过期提交确认卡片时保持 pending，并在飞书重新连上后自动 patch 卡片去掉旧版遗留的「截止」时间文案；新增重启后卡片刷新测试，npm test 108/108、typecheck、build 全过；dist/daemon.js 已重新热拷。
+- Next: 1) 任务 #148 结束后确认 daemon 热重启到 0.26.17；2) 本次提交确认卡片 ask_my866vug_79d1df 不过期，等待点选；3) 下次提交确认卡片应直接无截止时间。

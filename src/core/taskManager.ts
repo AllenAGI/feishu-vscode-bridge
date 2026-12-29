@@ -22,6 +22,10 @@ interface RunningEntry {
   resultIsError?: boolean;
   spawnError?: string;
   sessionId?: string;
+  /** Claude Code stopped the old turn to auto-switch into a new session inside the same wrapper. */
+  hookStopped?: boolean;
+  /** Plain-text output from the relaunched session (e.g. `claude <prompt>` without stream-json). */
+  continuationText?: string;
   finished: boolean;
 }
 
@@ -638,12 +642,52 @@ export class TaskManager extends EventEmitter {
   private onStdoutLine(task: Task, entry: RunningEntry, line: string): void {
     this.appendLog(task, line);
     entry.stdoutTail = tail(`${entry.stdoutTail}\n${line}`, 8000);
+    // After an in-wrapper context switch (`brain agent-run` relaunches Claude in the same
+    // process), the replacement session may print plain text instead of stream-json.
+    let isJsonLine = false;
+    if (line.trim().startsWith('{')) {
+      try {
+        JSON.parse(line);
+        isJsonLine = true;
+      } catch {
+        /* plain text that happens to start with '{' */
+      }
+    }
+    if (entry.hookStopped && !isJsonLine) {
+      const chunk = entry.continuationText ?? '';
+      if (chunk.length < 200000) entry.continuationText = `${chunk}${line}\n`;
+      const trimmed = line.trim();
+      if (trimmed) {
+        const text = truncate(trimmed.replace(/\s+/g, ' '), 800);
+        if (text && task.progress !== text) {
+          task.progress = text;
+          this.recordStep(task, text);
+          this.touchProgress(task);
+        }
+      }
+      return;
+    }
     const parsed = parseAgentLine(task.agent, line);
     if (parsed.sessionId && parsed.sessionId !== task.sessionId) {
       task.sessionId = parsed.sessionId;
       entry.sessionId = parsed.sessionId;
     }
-    if (parsed.kind === 'progress' && parsed.text) {
+    if (parsed.kind === 'hook_stop') {
+      entry.hookStopped = true;
+      entry.resultIsError = false;
+      // The hook-stop result must not become the final task result; the replacement
+      // session keeps running in the same wrapper and will output the real answer.
+      task.result = undefined;
+      const detail = String(parsed.text ?? '')
+        .replace(/^Operation stopped by hook[:：]\s*/i, '')
+        .trim();
+      const text = truncate(`🔄 上下文切换：${detail || '已切换到新会话继续任务…'}`, 500);
+      if (task.progress !== text) {
+        task.progress = text;
+        this.recordStep(task, text);
+        this.touchProgress(task);
+      }
+    } else if (parsed.kind === 'progress' && parsed.text) {
       const text = truncate(parsed.text.replace(/\s+/g, ' ').trim(), 800);
       if (parsed.finalText) entry.finalText = parsed.finalText;
       if (text && task.progress !== text) {
@@ -740,8 +784,18 @@ export class TaskManager extends EventEmitter {
       task.error = `无法启动 Agent：${entry.spawnError}`;
     } else if (code === 0 && !resultIsError) {
       status = 'succeeded';
-      const finalResult = (task.result || entry.finalText || (task.agent === 'custom' ? stdoutTail : '')).trim();
-      task.result = finalResult || '(任务完成，无输出)';
+      const continuation = (entry.continuationText ?? '').trim();
+      const finalResult = (
+        task.result ||
+        continuation ||
+        entry.finalText ||
+        (task.agent === 'custom' ? stdoutTail : '')
+      ).trim();
+      task.result =
+        finalResult ||
+        (entry.hookStopped
+          ? '（已切换新会话继续任务，但新会话没有返回文本输出；发送 /log 查看完整日志）'
+          : '(任务完成，无输出)');
       task.error = undefined;
     } else {
       status = 'failed';

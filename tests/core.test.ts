@@ -163,6 +163,30 @@ test('parser: claude stream-json events', () => {
   const error = parseClaudeLine(JSON.stringify({ type: 'result', result: '失败了', is_error: true }));
   assert.deepEqual(error, { kind: 'result', text: '失败了', isError: true });
 
+  const hookInfo = parseClaudeLine(
+    JSON.stringify({
+      type: 'system',
+      subtype: 'informational',
+      content: 'Operation stopped by hook: 旧会话上下文约 634896 tokens，已自动切换',
+      prompt_submit_outcome: { kind: 'stopped_by_hook' },
+      session_id: 'old-sess',
+    }),
+  );
+  assert.equal(hookInfo.kind, 'hook_stop');
+  assert.equal(hookInfo.sessionId, 'old-sess');
+  const hookResult = parseClaudeLine(
+    JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: 'Operation stopped by hook: 已自动切换到新的 claude 会话继续任务。',
+      prompt_ending: { kind: 'stopped_by_hook' },
+      session_id: 'old-sess',
+    }),
+  );
+  assert.equal(hookResult.kind, 'hook_stop');
+  assert.match(hookResult.text ?? '', /已自动切换/);
+
   assert.equal(parseClaudeLine('plain text').kind, 'text');
   assert.equal(parseClaudeLine(JSON.stringify({ type: 'user', message: {} })).kind, 'log');
 });
@@ -215,6 +239,46 @@ test('task manager: successful run emits lifecycle events and captures result', 
   const log = manager.getLog(done, 5000);
   assert.match(log, /正在处理任务/);
   assert.match(log, /非 JSON 输出行：hello world/);
+  await manager.dispose();
+});
+
+test('task manager: context-switch hook stop keeps running and captures relaunched session plain output', async () => {
+  const dir = tempDir('fb-tm-switch-');
+  const binDir = tempDir('fb-tm-switch-bin-');
+  const script = path.join(dir, 'switch-agent.mjs');
+  fs.writeFileSync(
+    script,
+    [
+      "const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');",
+      "emit({ type: 'system', subtype: 'init', model: 'fake-model', session_id: 'old-sess' });",
+      "emit({ type: 'system', subtype: 'informational', content: 'Operation stopped by hook: 旧会话上下文约 634896 tokens，达到阈值 600000；已自动切换到新的 claude 会话继续任务。', level: 'warning', prevent_continuation: true, prompt_submit_outcome: { kind: 'stopped_by_hook' }, session_id: 'old-sess' });",
+      "emit({ type: 'result', subtype: 'success', is_error: false, result: 'Operation stopped by hook: 旧会话上下文约 634896 tokens，达到阈值 600000；已自动切换到新的 claude 会话继续任务。', prompt_ending: { kind: 'stopped_by_hook' }, session_id: 'old-sess' });",
+      "process.stdout.write('**新会话完成：TaskJournal 已合入**\\n');",
+      "process.stdout.write('\\n');",
+      "process.stdout.write('- 新会话续跑并总结了结果\\n');",
+    ].join('\n'),
+    'utf8',
+  );
+  const shim = path.join(binDir, 'claude');
+  fs.writeFileSync(shim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} "$@"\n`, 'utf8');
+  fs.chmodSync(shim, 0o755);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${oldPath}`;
+  cleanups.push(() => {
+    process.env.PATH = oldPath;
+  });
+  const { manager, events } = createManager(dir, { agent: 'claude' });
+  const task = manager.enqueue({ prompt: 'continue task', source: 'cli' });
+  await waitFor(() => events.some((e) => e.kind === 'finished' && e.task.id === task.id), 8000, 'switch task finished');
+  const done = manager.getTask(task.id)!;
+  assert.equal(done.status, 'succeeded');
+  assert.match(done.result ?? '', /\*\*新会话完成：TaskJournal 已合入\*\*/);
+  assert.match(done.result ?? '', /新会话续跑并总结了结果/);
+  assert.doesNotMatch(done.result ?? '', /Operation stopped by hook/);
+  assert.ok(
+    (done.steps ?? []).some((step) => /上下文切换/.test(step)),
+    'hook-stop switch is surfaced as a progress step',
+  );
   await manager.dispose();
 });
 
@@ -345,7 +409,7 @@ async function startBridge(
     transcribeAudio?: (audio: Buffer) => Promise<string>;
     extraWorkspaces?: Array<{ name: string; path: string; virtual?: boolean }>;
     deliverClaudeChat?: (request: QuotedDeliveryRequest) => Promise<QuotedDeliveryResult>;
-    quotaProvider?: () => Promise<{ data?: any; error?: string }>;
+    quotaProvider?: () => Promise<{ data?: any; error?: string; now?: number }>;
     sessionTitleProvider?: (input: { sessionId: string; workspace?: string; agent?: string }) => string | undefined;
     userHomeDir?: string;
     replyWatchPollMs?: number;
@@ -2454,6 +2518,46 @@ test('bridge: quoted VS Code Codex card is delivered to the VS Code Codex chat a
   const stored = JSON.parse(fs.readFileSync(path.join(home, 'data', 'quoted-contexts.json'), 'utf8')) as any;
   assert.equal(stored[sent.messageId].source, 'vscode');
   assert.equal(bridge.tasks.tasks.length, 0, 'delivered message must not create a headless task');
+  await bridge.dispose();
+});
+
+test('bridge: quoting a delivery confirmation card continues the same session instead of the chat default', async () => {
+  const calls: QuotedDeliveryRequest[] = [];
+  const { bridge, mock, ws } = await startBridge(
+    {},
+    {
+      deliverClaudeChat: async (request) => {
+        calls.push(request);
+        return { ok: true, mode: 'panel-input' };
+      },
+    },
+  );
+  const sessionId = '01a2bcb2-21c7-7691-9ca6-a6cf62efb6e2';
+  const sent = await bridge.notify({
+    title: 'Codex 完成 · demo',
+    body: 'ok',
+    workspace: ws,
+    sessionId,
+    agent: 'codex',
+    source: 'vscode',
+  });
+  assert.ok(sent.messageId);
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('跑完了么'), quotedMessageId: sent.messageId });
+  await waitFor(() => calls.length === 1, 5000, 'first delivery');
+  const ack = mock.records
+    .slice(before)
+    .find((r) => r.kind === 'reply' && cardText(r.card).includes('已投递到 VS Code Codex 聊天'));
+  assert.ok(ack?.messageId, 'delivery ack message id captured');
+
+  // Quoting the "已投递到…" confirmation card must keep continuing that same Codex session,
+  // not fall back to the chat's default agent / old remembered session.
+  await mock.injectMessage({ ...incoming('继续这个'), quotedMessageId: ack!.messageId });
+  await waitFor(() => calls.length === 2, 5000, 'second delivery via ack quote');
+  assert.equal(calls[1].agent, 'codex');
+  assert.equal(calls[1].sessionId, sessionId);
+  assert.equal(calls[1].prompt, '继续这个');
+  assert.equal(bridge.tasks.tasks.length, 0, 'quoting the ack card must not create a headless task');
   await bridge.dispose();
 });
 
@@ -4844,6 +4948,29 @@ test('cli: feishu-bridge ask sends a choice card, blocks for the click and print
     /\*\*会话\*\*：`cli-env-session-1`\n+\*\*需要你选择\*\*：带环境会话的问题/,
   );
 
+  // --timeout 0 means the card never expires and the card omits the deadline line.
+  const noExpire = await runCli([
+    'ask',
+    '永不过期检查？',
+    '--option',
+    '好',
+    '--option',
+    '不',
+    '--workspace',
+    ws,
+    '--timeout',
+    '0',
+    '--no-wait',
+    '--json',
+  ]);
+  assert.equal(noExpire.code, 0, noExpire.stderr);
+  const noExpireJson = JSON.parse(noExpire.stdout);
+  assert.equal(noExpireJson.ask.expiresAt, 0);
+  const noExpireCard = [...mock.records]
+    .reverse()
+    .find((r) => r.kind === 'send' && /永不过期检查/.test(cardText(r.card)))!;
+  assert.doesNotMatch(cardText(noExpireCard.card), /截止/);
+
   const timedOut = await runCli([
     'ask',
     '没人选',
@@ -4862,7 +4989,7 @@ test('cli: feishu-bridge ask sends a choice card, blocks for the click and print
 });
 
 test('bridge: deferred ask is sent after the task result and answering resumes the session', async () => {
-  const { bridge, mock, ws } = await startBridge({ notifyFinishMinSeconds: 0 });
+  const { bridge, mock, home, ws } = await startBridge({ notifyFinishMinSeconds: 0 });
   const task = bridge.tasks.enqueue({
     prompt: 'deferred result task',
     workspacePath: ws,
@@ -4878,7 +5005,7 @@ test('bridge: deferred ask is sent after the task result and answering resumes t
     taskId: task.id,
     agent: 'custom',
     deferUntilResult: true,
-    timeoutSeconds: 30,
+    timeoutSeconds: 1,
   });
   assert.equal(askRes.status, 'deferred');
   assert.equal(askRes.ask.deferred, true);
@@ -4909,6 +5036,16 @@ test('bridge: deferred ask is sent after the task result and answering resumes t
   const actions = (askRecord.card as any).elements
     .filter((e: any) => e.tag === 'action')
     .flatMap((e: any) => e.actions);
+  const commitAskId = String(actions[0].value.askId);
+  // Commit confirmation cards never expire, even when a short timeout was passed.
+  assert.doesNotMatch(cardText(askRecord.card), /截止/);
+  const savedAsks = JSON.parse(fs.readFileSync(path.join(home, 'data', 'asks.json'), 'utf8'));
+  assert.equal(savedAsks[commitAskId].expiresAt, 0);
+  assert.equal(savedAsks[commitAskId].timeoutSeconds, 0);
+  assert.equal(savedAsks[commitAskId].status, 'pending');
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  const stillPending = JSON.parse(fs.readFileSync(path.join(home, 'data', 'asks.json'), 'utf8'));
+  assert.equal(stillPending[commitAskId].status, 'pending');
   const clicked = await mock.injectAction({
     operatorOpenId: 'ou_owner',
     messageId: askRecord.messageId,
@@ -4973,9 +5110,79 @@ test('cli: commit confirmation ask inside a task auto-defers until the result is
     !mock.records.some((r) => r.kind === 'send' && /是否提交当前改动/.test(cardText(r.card))),
     'auto-deferred commit card must not be sent before the result',
   );
+  const deferredAsks = JSON.parse(fs.readFileSync(path.join(home, 'data', 'asks.json'), 'utf8'));
+  const commitAsk = Object.values(deferredAsks).find((a: any) => /是否提交当前改动/.test(a.question)) as any;
+  assert.equal(commitAsk.timeoutSeconds, 0);
+  assert.equal(commitAsk.expiresAt, 0);
   bridge.stopTask(longTask.id);
   await waitFor(() => bridge.tasks.getTask(longTask.id)?.status === 'stopped', 5000, 'long task stopped');
   await bridge.dispose();
+});
+
+test('bridge: pending commit confirmation card survives a daemon reload and stays clickable', async () => {
+  const { bridge, mock, home, ws, settings, workspaces } = await startBridge({ notifyFinishMinSeconds: 0 });
+  const task = bridge.tasks.enqueue({
+    prompt: 'reload commit card task',
+    workspacePath: ws,
+    agent: 'custom',
+    source: 'feishu',
+    chatId: 'oc_chat',
+    scopeId: 'oc_chat',
+  });
+  await bridge.ask({
+    question: '是否提交当前改动？',
+    options: ['提交并推送（git commit + git push）', '暂不提交'],
+    workspace: ws,
+    taskId: task.id,
+    agent: 'custom',
+    deferUntilResult: true,
+    timeoutSeconds: 1,
+  });
+  await waitFor(
+    () => mock.records.some((r) => r.kind === 'send' && /是否提交当前改动/.test(cardText(r.card))),
+    5000,
+    'commit card sent after result',
+  );
+  const sent = [...mock.records]
+    .reverse()
+    .find((r) => r.kind === 'send' && /是否提交当前改动/.test(cardText(r.card)))!;
+  const action = (sent.card as any).elements
+    .find((e: any) => e.tag === 'action')
+    .actions[0];
+  const askId = String(action.value.askId);
+  await waitFor(() => bridge.tasks.getTask(task.id)?.status === 'succeeded', 8000, 'origin task succeeded');
+  await bridge.dispose();
+
+  // Simulate daemon hot-restart: load asks.json from disk in a fresh bridge instance.
+  const bridge2 = new Bridge({
+    homeDir: home,
+    userHomeDir: home,
+    getSettings: () => ({ ...settings, apiPort: settings.apiPort + 1 }),
+    getWorkspaces: () => workspaces,
+    log: () => undefined,
+  });
+  cleanups.push(() => bridge2.dispose());
+  await bridge2.start();
+  const mock2 = bridge2.transport as MockTransport;
+  await waitFor(
+    () =>
+      mock2.records.some(
+        (r) => r.kind === 'patch' && r.messageId === sent.messageId && !/截止/.test(cardText(r.card)),
+      ),
+    3000,
+    'revived commit card patched without deadline',
+  );
+  const clicked = await mock2.injectAction({
+    operatorOpenId: 'ou_owner',
+    messageId: sent.messageId,
+    value: action.value,
+  });
+  assert.equal(clicked.toast?.type, 'success');
+  const stored = JSON.parse(fs.readFileSync(path.join(home, 'data', 'asks.json'), 'utf8'));
+  assert.equal(stored[askId].status, 'answered');
+  assert.equal(stored[askId].selected.label, '提交并推送（git commit + git push）');
+  await waitFor(() => bridge2.tasks.tasks.length >= 2, 5000, 'follow-up task after reload');
+  await bridge2.dispose();
 });
 
 test('ask hook: AskUserQuestion routes options to feishu-bridge ask and returns the chosen option', () => {
@@ -5693,7 +5900,7 @@ test('quota: report formats remaining/reset times and /quota + panel button retu
   assert.equal(normalizeVoiceCommand('查看额度'), '/quota');
   assert.equal(normalizeVoiceCommand('quota'), '/quota');
 
-  const { bridge, mock } = await startBridge({}, { quotaProvider: async () => ({ data }) });
+  const { bridge, mock } = await startBridge({}, { quotaProvider: async () => ({ data, now }) });
   await mock.injectMessage(incoming('/quota'));
   await waitFor(
     () => mock.records.some((r) => r.kind === 'reply' && cardText(r.card).includes('Agent 剩余额度')),

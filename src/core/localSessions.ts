@@ -42,7 +42,10 @@ function extractUserText(message: any): string {
   }
   for (const raw of candidates) {
     const text = stripInjectedTags(raw).replace(/\s+/g, ' ').trim();
-    if (text && !text.startsWith('<')) return text.slice(0, 90);
+    if (!text || text.startsWith('<')) continue;
+    // Context-switch bootstrap prompt, not a meaningful chat title.
+    if (/^你是接手\s+.+?\s+工作的\s+.+?\s*会话[。.：:]/.test(text)) continue;
+    return text.slice(0, 90);
   }
   return '';
 }

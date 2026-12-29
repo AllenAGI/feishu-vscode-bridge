@@ -1,5 +1,5 @@
 export interface ParsedAgentLine {
-  kind: 'progress' | 'result' | 'error' | 'text' | 'log';
+  kind: 'progress' | 'result' | 'error' | 'text' | 'log' | 'hook_stop';
   text?: string;
   isError?: boolean;
   /** A candidate final message that may be overwritten by later lines. */
@@ -51,8 +51,29 @@ export function parseClaudeLine(line: string): ParsedAgentLine {
     if (parts.length) return { kind: 'progress', text: parts.join('\n') };
     return { kind: 'log' };
   }
+  if (o.type === 'system' && o.subtype === 'informational') {
+    const content = typeof o.content === 'string' ? o.content : '';
+    const outcome = o.prompt_submit_outcome;
+    const stoppedByHook =
+      (outcome && typeof outcome === 'object' && outcome.kind === 'stopped_by_hook') ||
+      /^Operation stopped by hook[:：]/i.test(content.trim());
+    if (stoppedByHook) {
+      const out: ParsedAgentLine = { kind: 'hook_stop', text: content };
+      if (typeof o.session_id === 'string' && o.session_id) out.sessionId = o.session_id;
+      return out;
+    }
+  }
   if (o.type === 'result') {
     const text = typeof o.result === 'string' ? o.result : '';
+    const ending = o.prompt_ending;
+    const stoppedByHook =
+      (ending && typeof ending === 'object' && ending.kind === 'stopped_by_hook') ||
+      /^Operation stopped by hook[:：]/i.test(text.trim());
+    if (stoppedByHook) {
+      const out: ParsedAgentLine = { kind: 'hook_stop', text };
+      if (typeof o.session_id === 'string' && o.session_id) out.sessionId = o.session_id;
+      return out;
+    }
     const out: ParsedAgentLine = { kind: 'result', text, isError: !!o.is_error };
     if (typeof o.session_id === 'string' && o.session_id) out.sessionId = o.session_id;
     return out;

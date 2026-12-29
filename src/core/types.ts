@@ -252,6 +252,7 @@ export interface AskRecord {
   source?: string;
   taskSummary?: string;
   createdAt: number;
+  /** Epoch ms when the ask expires; 0 = never expires (e.g. commit confirmation cards). */
   expiresAt: number;
   status: AskStatus;
   selected?: AskSelected;
@@ -265,7 +266,7 @@ export interface AskRecord {
   taskId?: number;
   /** Card targets resolved at registration for deferred asks. */
   targets?: SendTarget[];
-  /** Wait timeout in seconds, applied when a deferred card is actually sent. */
+  /** Wait timeout in seconds, applied when a deferred card is actually sent; 0 = never expires. */
   timeoutSeconds?: number;
   /** Send the card only after the origin task's result has been delivered. */
   deferUntilResult?: boolean;
@@ -288,7 +289,7 @@ export interface AskInput {
   taskId?: number;
   /** Explicit Feishu target (open_id / chat_id / `type:id`). */
   target?: string | SendTarget | { receiveId?: string; receiveIdType?: string };
-  /** Wait duration for the user to pick an option (default 540s, 1..1800). */
+  /** Wait duration for the user to pick an option (default 540s, 1..1800; 0 = never expires). */
   timeoutSeconds?: number;
   /** false = return the ask id immediately without waiting for a click. */
   wait?: boolean;

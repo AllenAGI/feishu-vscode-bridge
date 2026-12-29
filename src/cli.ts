@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { isCommitConfirmationAsk } from './core/askPolicy.ts';
 
 interface Runtime {
   port: number;
@@ -80,7 +81,7 @@ async function api(method: string, pathname: string, body?: unknown, raw = false
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
+      ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
     });
   } catch (error) {
     fail(
@@ -179,7 +180,8 @@ function printHelp(): void {
       '  feishu-bridge send <标题> [正文]              同 notify',
       '  feishu-bridge ask <问题> --option "选项1" --option "选项2" [--option "选项3|说明"]',
       '                                                给飞书推送可点选择卡片并等待用户点选，返回所选选项',
-      '        [--detail 补充说明] [--timeout 540] [--workspace 名称|路径] [--target oc_xxx|ou_xxx]',
+      '        [--detail 补充说明] [--timeout 540|0] [--workspace 名称|路径] [--target oc_xxx|ou_xxx]',
+      '                                                --timeout 0 表示不过期；提交确认类问题默认不过期',
       '        [--agent claude|codex|antigravity|custom] [--session-id ID] [--source terminal|vscode|cli] [--no-wait]',
       '        [--after-result]                         任务内使用：先输出最终结果，任务结果发到飞书后再推送此选择卡片；',
       '                                                用户点选后自动续接当前会话继续处理（不阻塞当前回合）',
@@ -369,7 +371,17 @@ async function main(): Promise<void> {
       if (!question) fail('用法: feishu-bridge ask <问题> --option "选项1" --option "选项2" [...]');
       const options = optionArgs.map(parseAskOption).filter((o) => o.label);
       if (!options.length) fail('至少需要一个 --option 选项（可用 "标签|说明" 附带说明）');
-      const timeoutSeconds = Math.min(1800, Math.max(1, Math.round(Number(flags.timeout ?? 540)) || 540));
+      const commitConfirm = isCommitConfirmationAsk(
+        question,
+        options.map((o) => o.label),
+      );
+      let timeoutSeconds = 540;
+      if (flags.timeout !== undefined) {
+        const parsed = Number(flags.timeout);
+        if (Number.isFinite(parsed)) timeoutSeconds = Math.min(1800, Math.max(0, Math.round(parsed)));
+      }
+      // Commit confirmation cards never expire; --timeout 0 also means no expiry for any ask.
+      if (commitConfirm) timeoutSeconds = 0;
       const taskIdEnv = Number(process.env.FEISHU_BRIDGE_TASK_ID);
       const inTask = Number.isInteger(taskIdEnv) && taskIdEnv > 0;
       // `--after-result` defers the card until the task result is sent. Commit confirmation
@@ -377,12 +389,7 @@ async function main(): Promise<void> {
       const runtimeVersion = readRuntime().version;
       const supportsDeferredAsk = runtimeVersionAtLeast(runtimeVersion, '0.26.6');
       const autoCommitAfterResult =
-        !flags['after-result'] &&
-        !wantJson &&
-        inTask &&
-        supportsDeferredAsk &&
-        /提交当前改动|是否提交当前改动/.test(question) &&
-        options.some((o) => /暂不提交|先不提交/.test(o.label));
+        !flags['after-result'] && !wantJson && inTask && supportsDeferredAsk && commitConfirm;
       let afterResult = flags['after-result'] === true || autoCommitAfterResult;
       if (flags['after-result'] === true && !inTask) {
         fail('--after-result 只能在飞书桥任务内使用（缺少 FEISHU_BRIDGE_TASK_ID）。', 1);
@@ -416,7 +423,8 @@ async function main(): Promise<void> {
       if (typeof flags['task-summary'] === 'string' && flags['task-summary']) body.taskSummary = flags['task-summary'];
       if (typeof flags.target === 'string' && flags.target) body.target = flags.target;
       if (inTask) body.taskId = taskIdEnv;
-      const r = await api('POST', '/ask', body, false, (wait ? timeoutSeconds : 0) * 1000 + 20_000);
+      const requestTimeoutMs = wait ? (timeoutSeconds > 0 ? timeoutSeconds * 1000 + 20_000 : 0) : 20_000;
+      const r = await api('POST', '/ask', body, false, requestTimeoutMs);
       if (wantJson) {
         process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
         return;

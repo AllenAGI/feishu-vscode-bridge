@@ -23,10 +23,34 @@
 - 当前示例：`film.mp4` → `http://192.168.1.5:18793/_files/studio5-CW3Rrm/director/53bdc6b946eda5/film.mp4`；新增根目录只需在 `mobile-lan.json` 的 `files.roots` 里加路径并重载代理服务（`systemctl --user restart feishu-bridge-mobile-proxy`）。
 - 说明：Hook 脚本位于热生效层，已有的完成通知链路立即生效；任务卡片/日志的改写与 v0.23+ daemon 模式随重载后的新扩展生效。
 
+**提交确认选择卡片不再过期（v0.26.17）**
+
+- 问题：任务结束后推送的「是否提交当前改动？」选择卡片默认 540 秒截止，用户稍晚点选就提示已过期，无法再确认提交/推送。
+- 修复：新增 `src/core/askPolicy.ts` 统一识别提交确认类问题（问题含「提交改动 / 是否提交」且选项含「提交…」与「暂不提交 / 先不提交」，如「是否提交并推送本轮 E2E 实验改动？」）；CLI 与执行核心两侧都强制这类卡片不过期（`timeoutSeconds = 0`、`expiresAt = 0`，卡片不显示截止时间），并继续自动延后到任务结果之后推送。`feishu-bridge ask --timeout 0` 也可让任意选择卡片不过期。
+- 重启保留：已发出的不过期提交确认卡片在 daemon 热重启后会从 `asks.json` 恢复为待选择状态（不会像普通等待中的旧卡片那样被标记过期），仍可直接点击并自动续接会话。
+- 验证：新增 CLI `--timeout 0`、提交确认卡片不过期与 daemon 重启后仍可点选测试，`npm test` 108/108、typecheck、build 通过；版本 0.26.17。
+
+**上下文切换后新会话结果回传飞书 + 避开切换引导词当标题（v0.26.16）**
+
+- 问题：任务运行中触发上下文阈值自动切换时，旧会话的 `claude -p` 会输出一条 `Operation stopped by hook: ...已自动切换...` 的 result；飞书桥把它当成了任务最终结果，而同一包装器里原地重启的新会话（`brain agent-run`）输出的是纯文本、不是 stream-json，所以新会话真正跑完的总结没有更新到飞书任务卡。
+- 修复：`agentParsers.ts` 新增 `hook_stop` 事件识别（`stopped_by_hook` / `Operation stopped by hook`）；`TaskManager` 收到后不写入任务结果，而是保留运行状态并把切换提示作为进度，随后收集同一进程后续输出的纯文本（也兼容新会话若输出 stream-json），任务退出时把新会话文本作为最终结果；上下文切换进度也会记录到任务卡步骤。新会话如果没有文本输出会给出明确提示而不是旧 hook 文案。
+- 会话标题兜底跳过「你是接手 … 工作的 … 会话」上下文切换引导词，不会再把整段 handoff prompt 当作会话主标题。
+- 验证：新增 parser 与 TaskManager 上下文切换测试，`npm test` 全过；版本 0.26.16。
+
+**修复 CI 日期敏感测试导致 GitHub Actions 失败（v0.26.14）**
+
+- 问题：推送 `57cce4b` 后 GitHub Actions `build` job 在 `npm test` 失败（typecheck/build 通过）。根因是既有 quota 测试把数据时间写死在 2026-12-27 并在 `/quota` 卡片里断言「今天 14:30」，但 Bridge 渲染使用真实 `Date.now()`，跨到 12-28 后变成「昨天」。
+- 修复：`CapacityResult` 增加可选 `now` 时钟覆盖，`Bridge.buildQuotaCard` 透传 `result.now`（默认仍为 `Date.now()`），quota 测试的 `quotaProvider` 返回固定 `now`，CI/本地不再依赖运行日期；`npm test` 105/105 通过。
+
 **修复中间回复重复推送（v0.26.13）**
 
 - 问题：v0.26.11 的中间回复监听每 1 秒轮询一次，但飞书 API 发送耗时可能超过 1 秒；上一轮发送还未完成时下一轮轮询再次取到同一条 pending 文本，导致同一条中间回复被连续推送两次（legbot 工作区 Codex 会话出现多条相同卡片）。
 - 修复：`pollReplyWatches` 增加互斥标志，上一轮轮询（含发送）未完成时跳过新 tick；pending 队列改为发送前先出队、失败再放回；同时按规范化文本做 15 秒内去重（覆盖 transcript 重复写入同一文本的情况）。新增慢发送重叠轮询 + 重复文本测试，`npm test` 104/105（唯一失败仍为既有 quota 日期敏感测试），typecheck/build 通过。
+
+**引用「已投递到…」确认卡片继续同一会话（v0.26.15）**
+
+- 引用机器人发回的 `💻 已投递到 VS Code Codex 聊天` / `Claude 聊天` / `终端会话` 确认卡再发消息时，会继续投递到一个卡片对应的同一会话（沿用工作区、Agent、会话 id 及重定向关系），不再因为该确认消息未登记而退回当前聊天的默认 Agent / 旧会话、带出很老的会话主标题。
+- 新发出的确认卡会写入 `data/quoted-contexts.json`（与完成通知卡同样的引用上下文机制）。
 
 **快捷切换面板支持 Antigravity（v0.26.12）**
 
@@ -36,7 +60,7 @@
 
 **Agent 需要你决策时推送可点选择卡片（v0.26.0）**
 
-- **给 Agent 的决策选项 = 飞书可点选择卡片**：新增本地 API `POST /ask`、`GET /ask/:id`、`GET /asks`、`POST /ask/:id/cancel` 与 CLI `feishu-bridge ask "<问题>" --option "选项1" --option "选项2"`。卡片显示问题、补充说明（`--detail` / `--body`）和每个选项（`--option "标签|说明"`，最多 8 个）；点击按钮会走现有卡片回调 `card.action.trigger`（`act: "ask"`），桥校验 `allowedOpenIds` 后把选择结果写回等待中的请求，并把卡片原地更新为「✅ 已选择 / ⌛ 已过期 / 🚫 已取消」（镜像到多个目标群的卡片副本也会同步更新）。等待超时默认 540 秒（`--timeout` 1–1800 秒，超时 CLI 退出码 3、取消退出码 4）；`--no-wait` 只发卡片返回选择 ID，`ask-status <选择ID>` 查询状态；`--workspace` 默认取 `FEISHU_BRIDGE_WORKSPACE` 或当前目录，任务内调用（带 `FEISHU_BRIDGE_TASK_ID`）会同时投到该任务所在聊天；也可用 `--target oc_xxx|ou_xxx` 指定聊天。选择记录持久化在 `data/asks.json`，重启后未完成的旧选择标记为过期。
+- **给 Agent 的决策选项 = 飞书可点选择卡片**：新增本地 API `POST /ask`、`GET /ask/:id`、`GET /asks`、`POST /ask/:id/cancel` 与 CLI `feishu-bridge ask "<问题>" --option "选项1" --option "选项2"`。卡片显示问题、补充说明（`--detail` / `--body`）和每个选项（`--option "标签|说明"`，最多 8 个）；点击按钮会走现有卡片回调 `card.action.trigger`（`act: "ask"`），桥校验 `allowedOpenIds` 后把选择结果写回等待中的请求，并把卡片原地更新为「✅ 已选择 / ⌛ 已过期 / 🚫 已取消」（镜像到多个目标群的卡片副本也会同步更新）。等待超时默认 540 秒（`--timeout` 1–1800 秒，`--timeout 0` 表示不过期；提交确认类问题自动不过期；超时 CLI 退出码 3、取消退出码 4）；`--no-wait` 只发卡片返回选择 ID，`ask-status <选择ID>` 查询状态；`--workspace` 默认取 `FEISHU_BRIDGE_WORKSPACE` 或当前目录，任务内调用（带 `FEISHU_BRIDGE_TASK_ID`）会同时投到该任务所在聊天；也可用 `--target oc_xxx|ou_xxx` 指定聊天。选择记录持久化在 `data/asks.json`，重启后未完成的旧选择标记为过期。
 - **Claude Code 的 AskUserQuestion 自动转到飞书**：新增 PreToolUse Hook `scripts/feishu-ask-hook.py`（`install-local.sh` 会复制到 `~/.claude/hooks/` 并幂等写入 `~/.claude/settings.json` 的 `PreToolUse` matcher `AskUserQuestion`，保留已有 hook 并备份）。当 Claude Code 在 VS Code 聊天或终端里要问你问题（带选项的 `AskUserQuestion`）时，Hook 调用 `feishu-bridge ask` 把问题与选项推成飞书选择卡片并等待点击；用户点选后返回 `permissionDecision: deny` + `permissionDecisionReason`（含所选选项），模型据此直接继续，不再停在本地选择框上。等待默认 180 秒（可用 `FEISHU_ASK_HOOK_TIMEOUT` 调整）；超时/桥不可用/多选问题会自动静默回退到本地 AskUserQuestion 界面。
 - **其他 Agent（Codex / Antigravity / 自定义）**：在需要用户决策时运行 `feishu-bridge ask`（Bash/Shell 工具建议把超时设为 600000ms），命令会阻塞到用户点选并把所选标签打印到 stdout（`用户已在飞书选择：…`）；也可用 `--json` 获取原始结果。
 - 说明：卡片按钮回调复用现有长连接事件；`ask` 的 Web/API 逻辑在 daemon / 扩展核心中，v0.26.0 装入后执行核心热重启即生效（Hook / CLI 本身即刻生效）。`/doctor` 新增待选择卡片统计，`/help` 增加提示。

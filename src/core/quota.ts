@@ -6,6 +6,8 @@ import * as path from 'node:path';
 export interface CapacityResult {
   data?: Record<string, any>;
   error?: string;
+  /** Optional clock override for renders/tests; defaults to Date.now(). */
+  now?: number;
 }
 
 export interface QuotaReport {

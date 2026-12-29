@@ -3,6 +3,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { isCommitConfirmationAsk } from './askPolicy.ts';
 import {
   adoptCard,
   askCard,
@@ -59,9 +60,22 @@ import { byteLength, chunkText, ensureDirSync, firstLine, formatClock, formatDur
 import { normalizeVoiceCommand, transcribeAudioBuffer } from './voice.ts';
 import type { QuotedDeliveryRequest, QuotedDeliveryResult } from './types.ts';
 
-export const BRIDGE_VERSION = '0.26.13';
+export const BRIDGE_VERSION = '0.26.17';
 
 const AGENT_CHOICES = ['claude', 'codex', 'antigravity', 'custom'];
+
+/** 0 = never expire; otherwise 1..1800 seconds (falls back to `fallback` when unset/invalid). */
+function normalizeAskTimeout(value: unknown, fallback = 540): number {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  if (n <= 0) return 0;
+  return Math.min(1800, Math.max(1, Math.round(n)));
+}
+
+function askExpiryLabel(expiresAt: number): string {
+  return expiresAt > 0 ? `截止 ${formatClock(expiresAt)}` : '不过期';
+}
 
 export interface BridgeOptions {
   homeDir: string;
@@ -202,6 +216,8 @@ export class Bridge {
   private asks = new Map<string, AskRecord>();
   private askWaiters = new Map<string, (status: 'answered' | 'timeout' | 'cancelled') => void>();
   private askTimers = new Map<string, NodeJS.Timeout>();
+  /** Revived sent-deferred asks whose Feishu cards need a refresh (e.g. drop legacy deadline text). */
+  private pendingAskCardRefresh = new Set<string>();
   private sessionTitleCache = new Map<string, { value?: string; at: number }>();
   private replyWatches = new Map<string, ReplyWatch>();
   private replyWatchTimer: NodeJS.Timeout | undefined;
@@ -336,6 +352,20 @@ export class Bridge {
     this.connDetail = detail;
     this.connError = error;
     this.touch();
+    if (state === 'connected' || state === 'mock') this.flushPendingAskCardRefresh();
+  }
+
+  private flushPendingAskCardRefresh(): void {
+    if (!this.transport || !this.isOnline() || !this.pendingAskCardRefresh.size) return;
+    for (const id of [...this.pendingAskCardRefresh]) {
+      const ask = this.asks.get(id);
+      if (!ask || ask.status !== 'pending' || !ask.messages.length) {
+        this.pendingAskCardRefresh.delete(id);
+        continue;
+      }
+      this.patchAskMirrors(ask);
+      this.pendingAskCardRefresh.delete(id);
+    }
   }
 
   async start(): Promise<void> {
@@ -344,6 +374,7 @@ export class Bridge {
     await this.startTransport();
     this.tasks.resume();
     this.touch();
+    this.flushPendingAskCardRefresh();
   }
 
   private async startApi(): Promise<void> {
@@ -2300,9 +2331,29 @@ export class Bridge {
               }))
           : undefined;
         const timeoutSecondsRaw = Number(value.timeoutSeconds);
-        this.asks.set(id, {
+        const parsedTimeoutSeconds =
+          Number.isFinite(timeoutSecondsRaw) && timeoutSecondsRaw >= 0
+            ? Math.min(1800, Math.round(timeoutSecondsRaw))
+            : undefined;
+        const question = typeof value.question === 'string' ? value.question : '';
+        const commitConfirm = isCommitConfirmationAsk(
+          question,
+          options.map((o) => o.label),
+        );
+        const timeoutSeconds = commitConfirm ? 0 : parsedTimeoutSeconds;
+        const rawExpiresAt = Number(value.expiresAt);
+        let expiresAt = Number.isFinite(rawExpiresAt) && rawExpiresAt >= 0 ? rawExpiresAt : now;
+        if (timeoutSeconds === 0) expiresAt = 0;
+        const followUpOnAnswer = value.followUpOnAnswer === true;
+        // Pending asks from a previous process lost their in-memory waiter. Sent deferred
+        // cards (e.g. no-expiry commit confirmation) can still be clicked after a restart,
+        // so keep them pending; everything else is marked expired.
+        const canResumeAfterRestart =
+          messages.length > 0 && followUpOnAnswer && (expiresAt === 0 || expiresAt > now);
+        const status = rawStatus === 'pending' && !canResumeAfterRestart ? 'expired' : rawStatus;
+        const record: AskRecord = {
           id,
-          question: typeof value.question === 'string' ? value.question : '',
+          question,
           detail: typeof value.detail === 'string' ? value.detail : undefined,
           options,
           workspace: typeof value.workspace === 'string' ? value.workspace : undefined,
@@ -2312,22 +2363,24 @@ export class Bridge {
           source: typeof value.source === 'string' ? value.source : undefined,
           taskSummary: typeof value.taskSummary === 'string' ? value.taskSummary : undefined,
           createdAt: Number(value.createdAt) || now,
-          expiresAt: Number(value.expiresAt) || now,
-          // Any pending ask from a previous process lost its waiting request: mark it expired.
-          status: rawStatus === 'pending' ? 'expired' : rawStatus,
+          expiresAt,
+          status,
           selected,
           answeredAt: typeof value.answeredAt === 'number' ? value.answeredAt : undefined,
           messages,
           taskId: Number.isInteger(value.taskId) ? Number(value.taskId) : undefined,
           targets: targets?.length ? targets : undefined,
-          timeoutSeconds:
-            Number.isFinite(timeoutSecondsRaw) && timeoutSecondsRaw > 0
-              ? Math.min(1800, Math.max(1, Math.round(timeoutSecondsRaw)))
-              : undefined,
+          timeoutSeconds,
           deferUntilResult: value.deferUntilResult === true ? true : undefined,
-          followUpOnAnswer: value.followUpOnAnswer === true ? true : undefined,
+          followUpOnAnswer: followUpOnAnswer ? true : undefined,
           followUpStarted: value.followUpStarted === true ? true : undefined,
-        });
+        };
+        this.asks.set(id, record);
+        if (status === 'pending' && expiresAt > 0) this.armAskTimeout(record);
+        if (status === 'pending' && messages.length > 0 && timeoutSeconds === 0) {
+          // Card may still show the legacy deadline line; refresh it once online.
+          this.pendingAskCardRefresh.add(id);
+        }
       }
     } catch {
       /* no saved asks yet */
@@ -2500,6 +2553,10 @@ export class Bridge {
   private armAskTimeout(ask: AskRecord): void {
     const existing = this.askTimers.get(ask.id);
     if (existing) clearTimeout(existing);
+    if (!ask.expiresAt || ask.expiresAt <= 0) {
+      this.askTimers.delete(ask.id);
+      return;
+    }
     const delay = Math.max(1, ask.expiresAt - Date.now());
     const timer = setTimeout(() => this.expireAsk(ask.id), delay);
     timer.unref?.();
@@ -2534,16 +2591,21 @@ export class Bridge {
     }
     for (const ask of deferred) {
       try {
-        const timeoutSeconds = Math.max(1, Math.min(1800, Number(ask.timeoutSeconds) || 540));
-        ask.expiresAt = Date.now() + timeoutSeconds * 1000;
+        const commitConfirm = isCommitConfirmationAsk(
+          ask.question,
+          ask.options.map((option) => option.label),
+        );
+        const timeoutSeconds = commitConfirm ? 0 : normalizeAskTimeout(ask.timeoutSeconds, 540);
+        ask.timeoutSeconds = timeoutSeconds;
+        ask.expiresAt = timeoutSeconds > 0 ? Date.now() + timeoutSeconds * 1000 : 0;
         ask.followUpOnAnswer = true;
         await this.sendAskCardToTargets(ask, ask.targets ?? []);
         this.saveAsks();
         this.log(
           `已发送延后选择卡片 ${ask.id}（任务 #${task.id} 结果之后）：${truncate(ask.question, 120)} · 选项：` +
-            `${ask.options.map((option) => option.label).join(' / ')} · 截止 ${formatClock(ask.expiresAt)}`,
+            `${ask.options.map((option) => option.label).join(' / ')} · ${askExpiryLabel(ask.expiresAt)}`,
         );
-        this.armAskTimeout(ask);
+        if (ask.expiresAt > 0) this.armAskTimeout(ask);
       } catch (error) {
         ask.status = 'expired';
         this.saveAsks();
@@ -2590,7 +2652,12 @@ export class Bridge {
         '没有可接收选择卡片的飞书目标：请确认当前工作区已绑定通知群，或用 --workspace / --target 指定聊天',
       );
     }
-    const timeoutSeconds = Math.min(1800, Math.max(1, Math.round(Number(input.timeoutSeconds) || 540)));
+    const commitConfirm = isCommitConfirmationAsk(
+      question,
+      options.map((option) => option.label),
+    );
+    // Commit confirmation asks never expire; timeoutSeconds 0 = no expiry for other asks.
+    const timeoutSeconds = commitConfirm ? 0 : normalizeAskTimeout(input.timeoutSeconds, 540);
     const defer = input?.deferUntilResult === true;
     const taskActive = Boolean(task && (task.status === 'running' || task.status === 'queued'));
     const deferNow = defer && taskActive;
@@ -2616,7 +2683,7 @@ export class Bridge {
           ? taskOverview(task.prompt, 300)
           : undefined,
       createdAt: now,
-      expiresAt: deferNow ? 0 : now + timeoutSeconds * 1000,
+      expiresAt: deferNow || timeoutSeconds <= 0 ? 0 : now + timeoutSeconds * 1000,
       status: 'pending',
       messages: [],
       taskId: task?.id,
@@ -2643,11 +2710,11 @@ export class Bridge {
     this.saveAsks();
     this.log(
       `已发送选择卡片 ${id}（${record.messages.length} 个目标）：${truncate(record.question, 120)} · 选项：` +
-        `${record.options.map((option) => option.label).join(' / ')} · 截止 ${formatClock(record.expiresAt)}`,
+        `${record.options.map((option) => option.label).join(' / ')} · ${askExpiryLabel(record.expiresAt)}`,
     );
     if (defer) {
       // Task already finished before registration: send now, still allow click to continue the session.
-      this.armAskTimeout(record);
+      if (record.expiresAt > 0) this.armAskTimeout(record);
       return { ok: true, status: 'deferred', ask: this.summarizeAsk(record) };
     }
     if (input.wait === false) {
@@ -2667,9 +2734,11 @@ export class Bridge {
         resolve(result);
       };
       this.askWaiters.set(id, settle);
-      const timer = setTimeout(() => this.expireAsk(id), Math.max(1, record.expiresAt - Date.now()));
-      timer.unref?.();
-      this.askTimers.set(id, timer);
+      if (record.expiresAt > 0) {
+        const timer = setTimeout(() => this.expireAsk(id), Math.max(1, record.expiresAt - Date.now()));
+        timer.unref?.();
+        this.askTimers.set(id, timer);
+      }
     });
     return { ok: true, status, ask: this.summarizeAsk(this.asks.get(id) ?? record) };
   }
@@ -2885,7 +2954,7 @@ export class Bridge {
         'orange',
       );
     }
-    const report = buildQuotaReport(result.data);
+    const report = buildQuotaReport(result.data, result.now);
     return textCard('📊 Agent 剩余额度', report.text, report.hasLow ? 'orange' : 'blue');
   }
 
@@ -3142,13 +3211,14 @@ export class Bridge {
           : `已在 **${wsLabel}** 的 VS Code 集成终端中恢复 ${agentLabel} 会话（♻️ 续接会话 \`${sessionShort}…\`，未新建会话）并发送这条消息，\n` +
             `可直接在终端里的会话查看并交互。\n\n` +
             `**任务概述**：${truncate(prompt, 500)}${redirectNote}\n\n${forwardNote}`;
-      await this.reply(msg, textCard('💻 已投递到终端会话', body, 'green', sessionTitle));
+      const sentId = await this.reply(msg, textCard('💻 已投递到终端会话', body, 'green', sessionTitle));
+      this.rememberDeliveryReplyContext(sentId, ctx);
       return true;
     }
     this.log(
       `引用消息已投递到 ${vscodeChatLabel}（${result.mode === 'panel-opened' ? '已打开会话' : '现有聊天'}）：工作区 ${wsLabel} · 会话 ${sessionShort}… · 问题：${truncate(prompt, 120)}`,
     );
-    await this.reply(
+    const sentId = await this.reply(
       msg,
       textCard(
         `💻 已投递到 ${vscodeChatLabel}`,
@@ -3159,7 +3229,27 @@ export class Bridge {
         sessionTitle,
       ),
     );
+    this.rememberDeliveryReplyContext(sentId, ctx, prompt);
     return true;
+  }
+
+  /**
+   * Quoting a "已投递到…" confirmation card should keep continuing the session it refers to
+   * instead of falling back to the chat's default agent/old remembered session.
+   */
+  private rememberDeliveryReplyContext(messageId: string | undefined, ctx: QuotedContext, taskSummary?: string): void {
+    const id = String(messageId ?? '').trim();
+    if (!id || !ctx.sessionId) return;
+    this.quotedContexts.set(id, {
+      ...ctx,
+      workspace: ctx.workspace,
+      agent: ctx.agent,
+      sessionId: ctx.sessionId,
+      source: ctx.source,
+      taskSummary: taskSummary ? truncate(taskSummary, 500) : ctx.taskSummary,
+      createdAt: Date.now(),
+    });
+    this.saveQuotedContexts();
   }
 
   /** Follow-up to a terminal / VS Code chat notification card: run in its workspace/agent and resume its session. */

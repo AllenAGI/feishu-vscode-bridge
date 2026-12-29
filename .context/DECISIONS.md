@@ -260,3 +260,17 @@ Entry format:
 **Context:** 用户反馈：飞书引用 VS Code Claude 正在跑的长任务（LIO 矩阵与跨层重定位）询问进度时，Claude 中间回复只留在 VS Code，不推飞书；且运行中任务收到进度询问默认排进任务队列，无法即时得到进度。用户要求：只要用户问的（含中间回复）都要推送飞书；还在跑的任务里用户中间询问进度可以当 Side chat 并返回进度到飞书。
 **Decision:** ① 新增 src/core/replyWatcher.ts：增量读取 Claude/Codex JSONL transcript（只消费完整行、保留 offset）、提取 assistant 文本、解析 Claude/Codex transcript 路径；localSessions 导出 findClaudeTranscript。② Bridge 对引用投递到 VS Code/终端的 Claude/Codex 会话启动回复监听：投递前记录 transcript 基线 offset，轮询新增 assistant 文本并逐条以「中间回复」卡片回复到用户发消息的聊天/话题（含会话主标题、链接改写、引用上下文登记）；Stop Hook 完成通知到达时停止监听；若最终摘要与最近推送的中间回复一致，则原地 patch 该卡片为完成卡片并记录 turnKey，不重复发消息；监听 2h 无活动自动过期。③ handleText 新增 isProgressQuestion：运行中任务（当前聊天或引用任务）收到进度/状态类问句（进度怎么样、跑完了么、什么状态、啥情况等）自动转 handleSideQuestion，不排队不打断主任务；ack 卡片立即返回当前进度与最近步骤，最终回答卡片也带最新进度；其他普通消息仍按 DR-033 默认排队；显式 /btw 不变。④ 更新 helpCard、README；版本 0.26.11；新增 3 项测试（replyWatcher、中间回复推送/去重停止、进度询问 Side chat），typecheck/build 通过，npm test 103/104（唯一失败为既有 quota 日期敏感测试）；dist/daemon.js 已热拷等待空闲热重启。
 **Trade-offs accepted:** 中间回复监听基于本地 transcript 文件轮询（默认 1s，daemon 重启会丢失未结束监听）；依赖 transcript 格式（Claude assistant/Codex response_item）；同一轮多次推送中间卡片，最终完成卡片可能以 patch 最近一张中间卡片呈现（不新发通知）；进度询问识别采用关键词启发式，极少数含进度词的非询问任务句可能误判为 Side chat；quota 日期敏感测试仍待单独处理。
+
+## DR-036 — 上下文自动切换后新会话结果回传飞书（v0.26.16） (2026-12-28)
+
+**Status:** Accepted
+**Context:** 用户反馈 multi_agent_cooperation 任务上下文达到阈值自动切换新会话后，飞书任务卡没有新会话的新反馈，只显示 Operation stopped by hook。根因：TaskManager 把旧 claude 的 hook-stop result 当最终结果；brain agent-run 包装器原地重启的新会话输出纯文本而非 stream-json，未成为任务结果；新会话标题兜底还把 handoff 引导词当主标题。
+**Decision:** ① agentParsers 新增 hook_stop：识别 Claude result 的 prompt_ending.kind=stopped_by_hook / Operation stopped by hook 文本及 system informational 的 stopped_by_hook；② TaskManager 收到 hook_stop 不写 task.result，保持运行，记录「🔄 上下文切换：…」进度/步骤；同一包装器后续非 JSON 纯文本累积到 continuationText 并更新进度（新会话若输出 stream-json 则仍按原逻辑解析 result）；任务退出时优先 task.result，其次 continuationText，其次 finalText，避免把 hook 文案当结果；③ localSessions 标题兜底跳过「你是接手 … 工作的 … 会话」handoff 引导词；④ 新增 parser 与 TaskManager 切换测试，typecheck/build 通过，npm test 107/107；README、版本 0.26.16；dist/daemon.js 已热拷等待空闲重启。
+**Trade-offs accepted:** 旧任务 #143/#144 已发出的错误结果卡片不会自动回填；新会话纯文本若含大量中间行会全部作为结果（上限 200KB 收集）；目前主要覆盖 Claude headless + brain agent-run 路径，其他 Agent 同类 hook 切换尚未适配。
+
+## DR-037 — 提交确认选择卡片永不过期（v0.26.17） (2026-12-28)
+
+**Status:** Accepted
+**Context:** 用户要求提交指令不要设置过期时间；此前默认 540 秒过期导致稍晚无法点选提交/推送。
+**Decision:** 提交确认类选择卡片不设置过期时间：CLI 与执行核心强制 timeoutSeconds=0/expiresAt=0，卡片不显示截止；ask --timeout 0 可让任意卡片不过期；已发出的不过期提交卡片在 daemon 重启后保持待选择。
+**Trade-offs accepted:** 提交确认卡片会长期留在聊天里直到用户点选或手动取消；仅提交确认类与显式 --timeout 0 适用，其他提问仍默认 540 秒过期。

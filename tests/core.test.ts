@@ -187,6 +187,33 @@ test('parser: claude stream-json events', () => {
   assert.equal(hookResult.kind, 'hook_stop');
   assert.match(hookResult.text ?? '', /已自动切换/);
 
+  const blocked = parseClaudeLine(
+    JSON.stringify({
+      type: 'system',
+      subtype: 'informational',
+      content:
+        'UserPromptSubmit operation blocked by hook:\n本会话上下文约 681836 tokens，已超过阈值 600000；调用方将自动切换到新会话继续处理，请勿继续使用旧会话。\n\nOriginal prompt: 选2',
+      prompt_submit_outcome: { kind: 'blocked_by_hook' },
+      session_id: 'old-sess',
+    }),
+  );
+  assert.equal(blocked.kind, 'context_overflow');
+  assert.equal(blocked.contextTokens, 681836);
+  assert.equal(blocked.sessionId, 'old-sess');
+  const blockedResult = parseClaudeLine(
+    JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result:
+        'UserPromptSubmit operation blocked by hook:\n本会话上下文约 681836 tokens，已超过阈值 600000；调用方将自动切换到新会话继续处理。',
+      prompt_ending: { kind: 'blocked_by_hook' },
+      session_id: 'old-sess',
+    }),
+  );
+  assert.equal(blockedResult.kind, 'context_overflow');
+  assert.equal(blockedResult.contextTokens, 681836);
+
   assert.equal(parseClaudeLine('plain text').kind, 'text');
   assert.equal(parseClaudeLine(JSON.stringify({ type: 'user', message: {} })).kind, 'log');
 });
@@ -282,6 +309,84 @@ test('task manager: context-switch hook stop keeps running and captures relaunch
   await manager.dispose();
 });
 
+test('task manager: context-overflow hook block retries in a fresh session and reports the switch', async () => {
+  const dir = tempDir('fb-tm-overflow-');
+  const binDir = tempDir('fb-tm-overflow-bin-');
+  const callsFile = path.join(dir, 'calls.jsonl');
+  const script = path.join(dir, 'overflow-agent.mjs');
+  fs.writeFileSync(
+    script,
+    [
+      "import fs from 'node:fs';",
+      `const calls = ${JSON.stringify(callsFile)};`,
+      "const args = process.argv.slice(2);",
+      "fs.appendFileSync(calls, JSON.stringify({ args, defer: process.env.AGENT_BRAIN_DEFER_SWITCH || '' }) + '\\n');",
+      "const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');",
+      "if (args.includes('--resume')) {",
+      "  emit({ type: 'system', subtype: 'init', model: 'fake-model', session_id: 'old-sess' });",
+      "  emit({ type: 'system', subtype: 'informational', content: 'UserPromptSubmit operation blocked by hook:\\n本会话上下文约 681836 tokens，已超过阈值 600000；调用方将自动切换到新会话继续处理。\\n\\nOriginal prompt: 选2', level: 'warning', prevent_continuation: true, prompt_submit_outcome: { kind: 'blocked_by_hook' }, session_id: 'old-sess' });",
+      "  emit({ type: 'result', subtype: 'success', is_error: false, result: 'UserPromptSubmit operation blocked by hook:\\n本会话上下文约 681836 tokens，已超过阈值 600000；调用方将自动切换到新会话继续处理。', prompt_ending: { kind: 'blocked_by_hook' }, session_id: 'old-sess' });",
+      "} else {",
+      "  emit({ type: 'system', subtype: 'init', model: 'fake-model', session_id: 'new-sess' });",
+      "  emit({ type: 'assistant', message: { content: [{ type: 'text', text: '新会话开始处理' }] } });",
+      "  emit({ type: 'result', subtype: 'success', is_error: false, result: '选2 已在新会话执行完成', session_id: 'new-sess' });",
+      "}",
+    ].join('\n'),
+    'utf8',
+  );
+  const shim = path.join(binDir, 'claude');
+  fs.writeFileSync(shim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} "$@"\n`, 'utf8');
+  fs.chmodSync(shim, 0o755);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${oldPath}`;
+  cleanups.push(() => {
+    process.env.PATH = oldPath;
+  });
+  const fakeHome = tempDir('fb-tm-overflow-home-');
+  const projectDir = path.join(fakeHome, '.claude', 'projects', path.resolve(dir).replace(/[^A-Za-z0-9]/g, '-'));
+  fs.mkdirSync(projectDir, { recursive: true });
+  const transcriptPath = path.join(projectDir, 'old-sess.jsonl');
+  fs.writeFileSync(transcriptPath, '{"type":"user","message":{"content":"previous work"}}\n', 'utf8');
+  const oldHome = process.env.HOME;
+  process.env.HOME = fakeHome;
+  cleanups.push(() => {
+    process.env.HOME = oldHome;
+  });
+  const { manager, events } = createManager(dir, { agent: 'claude' });
+  const task = manager.enqueue({ prompt: '选2', source: 'cli', chatId: 'oc_chat', scopeId: 'oc_chat', resumeSessionId: 'old-sess' });
+  await waitFor(
+    () => events.some((e) => e.kind === 'finished' && e.task.id === task.id),
+    10000,
+    'context overflow task finished after retry',
+  );
+  const done = manager.getTask(task.id)!;
+  assert.equal(done.status, 'succeeded');
+  assert.equal(done.sessionId, 'new-sess');
+  assert.match(done.result ?? '', /旧会话上下文超限/);
+  assert.match(done.result ?? '', /已自动切换到新会话/);
+  assert.match(done.result ?? '', /选2 已在新会话执行完成/);
+  assert.doesNotMatch(done.result ?? '', /UserPromptSubmit operation blocked by hook/);
+  assert.ok((done.steps ?? []).some((step) => /上下文超限/.test(step)), 'switch step recorded');
+  const calls = fs
+    .readFileSync(callsFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.equal(calls.length, 2, 'should invoke old session then a fresh session');
+  assert.ok(calls[0].args.includes('--resume'), 'first attempt resumed the old session');
+  assert.ok(!calls[1].args.includes('--resume'), 'retry starts a fresh session');
+  assert.equal(calls[0].defer, '1');
+  assert.equal(calls[1].defer, '1');
+  const continuationPrompt = String(calls[1].args[calls[1].args.length - 1] ?? '');
+  assert.match(continuationPrompt, /选2/);
+  assert.match(continuationPrompt, /old-sess/);
+  assert.match(continuationPrompt, /旧会话完整记录/);
+  assert.ok(continuationPrompt.includes(transcriptPath), 'continuation prompt points at the old transcript');
+  const sessionKey = `oc_chat|${done.workspace}|claude`;
+  assert.equal(manager.sessions.get(sessionKey)?.sessionId, 'new-sess');
+  await manager.dispose();
+});
+
 test('task manager: agent error result and non-zero exit are failures', async () => {
   const dir = tempDir('fb-tm-fail-');
   const { manager, events } = createManager(dir, { agent: 'custom' });
@@ -358,6 +463,74 @@ test('task manager: queue is sequential with maxConcurrentTasks=1 and persists t
   await manager.dispose();
   await waitFor(() => manager2.getTask(c.id)?.status === 'succeeded', 8000, 'third succeeded');
   await manager2.dispose();
+});
+
+test('task manager: different sessions and workspaces run concurrently, same session/workspace stays serial', async () => {
+  const root = tempDir('fb-tm-lanes-');
+  const wsA = path.join(root, 'ws-a');
+  const wsB = path.join(root, 'ws-b');
+  fs.mkdirSync(wsA, { recursive: true });
+  fs.mkdirSync(wsB, { recursive: true });
+  const events: Array<{ kind: string; task: Task }> = [];
+  const manager = new TaskManager({
+    dataDir: path.join(root, 'data'),
+    getSettings: () => makeSettings({ agent: 'custom', maxConcurrentTasks: 3 }),
+    getWorkspaces: () => [
+      { name: 'ws-a', path: wsA },
+      { name: 'ws-b', path: wsB },
+    ],
+    log: () => undefined,
+  });
+  manager.on('task', (task: Task, kind: string) => events.push({ kind, task }));
+  cleanups.push(() => manager.dispose());
+
+  const longA = manager.enqueue({ prompt: 'LONG a', source: 'feishu', chatId: 'oc_a', scopeId: 'oc_a', workspacePath: wsA });
+  const sameSessionA = manager.enqueue({
+    prompt: 'same session a',
+    source: 'feishu',
+    chatId: 'oc_a',
+    scopeId: 'oc_a',
+    workspacePath: wsA,
+  });
+  const otherChatSameWs = manager.enqueue({
+    prompt: 'other chat same workspace',
+    source: 'feishu',
+    chatId: 'oc_b',
+    scopeId: 'oc_b',
+    workspacePath: wsA,
+  });
+  const otherWs = manager.enqueue({
+    prompt: 'other session b',
+    source: 'feishu',
+    chatId: 'oc_b',
+    scopeId: 'oc_b',
+    workspacePath: wsB,
+  });
+
+  await waitFor(
+    () => manager.getTask(longA.id)?.status === 'running' && manager.getTask(otherWs.id)?.status === 'running',
+    5000,
+    'parallel tasks running',
+  );
+  assert.equal(manager.getTask(sameSessionA.id)?.status, 'queued', 'same session waits');
+  assert.equal(manager.getTask(otherChatSameWs.id)?.status, 'queued', 'same workspace waits');
+  await waitFor(() => manager.getTask(otherWs.id)?.status === 'succeeded', 8000, 'other workspace finished');
+  assert.equal(manager.getTask(sameSessionA.id)?.status, 'queued');
+  assert.equal(manager.getTask(otherChatSameWs.id)?.status, 'queued');
+
+  manager.stop(longA.id);
+  await waitFor(() => manager.getTask(longA.id)?.status === 'stopped', 8000, 'long task stopped');
+  // Only one of the two ws-a tasks may run at a time; both eventually finish without overlap.
+  await waitFor(
+    () => [sameSessionA, otherChatSameWs].every((t) => manager.getTask(t.id)?.status === 'succeeded'),
+    12000,
+    'remaining ws-a tasks finished',
+  );
+  const doneTasks = [sameSessionA, otherChatSameWs].map((t) => manager.getTask(t.id)!);
+  const [firstDone, secondDone] =
+    (doneTasks[0].startedAt ?? 0) <= (doneTasks[1].startedAt ?? 0) ? doneTasks : [doneTasks[1], doneTasks[0]];
+  assert.ok((secondDone.startedAt ?? 0) >= (firstDone.endedAt ?? 0), 'same-workspace tasks do not overlap');
+  assert.ok(events.filter((e) => e.kind === 'finished').length >= 4);
 });
 
 test('task manager: interrupted running task is marked failed on reload', async () => {
@@ -510,6 +683,30 @@ test('bridge: task from Feishu runs, patches card with progress and final result
   assert.match(finalText, /查看日志/);
   // summary in card is truncated to maxResultChars but task keeps full result
   assert.equal(task.result, '结果：hello bridge 完成');
+  await bridge.dispose();
+});
+
+test('bridge: in-flight completion delivery keeps status busy for idle hot restart guard', async () => {
+  const { bridge, mock } = await startBridge();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const origPatchCard = mock.patchCard.bind(mock);
+  mock.patchCard = async (messageId: string, card: object) => {
+    if (cardText(card).includes('结果：hello busy 完成')) await gate;
+    return origPatchCard(messageId, card);
+  };
+  await mock.injectMessage(incoming('hello busy'));
+  await waitFor(() => bridge.tasks.tasks[0]?.status === 'succeeded', 10000, 'task succeeded');
+  const busyCounts = bridge.getStatus().counts as { running: number; queued: number; pending: number };
+  assert.ok(busyCounts.pending >= 1, `expected pending delivery >= 1, got ${busyCounts.pending}`);
+  assert.ok(busyCounts.running >= 1, 'in-flight delivery must count as running for the hot restart guard');
+  release();
+  await waitFor(() => {
+    const counts = bridge.getStatus().counts as { running: number; queued: number; pending: number };
+    return counts.pending === 0 && counts.running === 0;
+  }, 8000, 'delivery finished');
   await bridge.dispose();
 });
 

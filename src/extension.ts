@@ -659,7 +659,7 @@ function handleDaemonUpdate(): void {
   scheduleRefresh();
   if (daemonPendingRestart && daemonClient && !daemonRestarting) {
     const counts = daemonClient.tasks.counts();
-    if (counts.running === 0 && counts.queued === 0) {
+    if (counts.running === 0 && counts.queued === 0 && counts.pending === 0) {
       void restartDaemonProcess('检测到新版本且任务已空闲');
     }
   }
@@ -677,7 +677,7 @@ function watchDaemonScript(): void {
     if (curr.mtimeMs <= startedAt) return; // already running this build
     daemonPendingRestart = true;
     const counts = daemonClient.tasks.counts();
-    if (counts.running === 0 && counts.queued === 0) {
+    if (counts.running === 0 && counts.queued === 0 && counts.pending === 0) {
       void restartDaemonProcess('检测到执行核心新版本');
     } else {
       logFn('检测到执行核心新版本；当前有任务运行，等待空闲后热重启执行核心');

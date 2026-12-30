@@ -23,6 +23,14 @@
 - 当前示例：`film.mp4` → `http://192.168.1.5:18793/_files/studio5-CW3Rrm/director/53bdc6b946eda5/film.mp4`；新增根目录只需在 `mobile-lan.json` 的 `files.roots` 里加路径并重载代理服务（`systemctl --user restart feishu-bridge-mobile-proxy`）。
 - 说明：Hook 脚本位于热生效层，已有的完成通知链路立即生效；任务卡片/日志的改写与 v0.23+ daemon 模式随重载后的新扩展生效。
 
+**上下文超限自动切新会话继续执行并回传结果（v0.26.18）**
+
+- 问题：旧会话达到上下文阈值时，brain 的 `UserPromptSubmit` hook 返回 `blocked_by_hook`，飞书桥把这个阻断文案直接当成任务结果发回，没有自动用新会话继续处理；而且后台桥任务被误判成 VS Code origin，brain 尝试找不存在的 VS Code 窗口切会话并反复失败。
+- 修复：
+  - 前台调用方托管：brain 新增 `AGENT_BRAIN_DEFER_SWITCH=1`（飞书桥为 Claude 任务自动注入）。达到上下文阈值时不尝试打开 VS Code/终端窗口，而是写交接并以 `blocked_by_hook` 返回明确的“上下文超限，调用方将切换新会话”原因；PreInvocation/Stop 不再排队 `pending_auto_switch`。
+  - 飞书桥：`agentParsers.ts` 识别 `blocked_by_hook` 的上下文超限消息（兼容旧格式）为 `context_overflow`；`TaskManager` 收到后不把阻断文案当最终结果，而是在原任务卡里自动启动全新 Claude 会话（不续接旧会话），把用户原始请求、旧会话 token 数/ID 和旧 transcript 路径写进续接 prompt（可被 session alias 识别），新会话完成后在原卡片回传，并在结果开头明确标注「♻️ 旧会话上下文超限（约 N tokens），已自动切换到新会话继续处理」。会话映射更新到新会话，后续引用/续聊自动走新会话；新会话仍被拦截则明确报错而不是展示 hook 文案。
+- 验证：新增 brain defer-switch 测试与飞书桥 parser/TaskManager 自动重试测试；brain `unittest` 103/103、bridge `npm test` 109/109、typecheck、build 通过；版本 0.26.18。
+
 **提交确认选择卡片不再过期（v0.26.17）**
 
 - 问题：任务结束后推送的「是否提交当前改动？」选择卡片默认 540 秒截止，用户稍晚点选就提示已过期，无法再确认提交/推送。
@@ -434,7 +442,7 @@ feishu-bridge --profile studio setup   # 独立的第二个机器人（独立配
 | `defaultReceiveId` / `defaultReceiveIdType` | 空 / `open_id` | 主动推送（CLI notify、任务卡片、VS Code 任务提醒）默认接收者；留空用 `allowedOpenIds[0]` |
 | `agent` | `claude` | 默认 Agent：`claude` / `codex` / `custom` |
 | `customCommand` / `customArgs` | `claude` / `-p {prompt} ...` | 自定义 Agent；参数占位符 `{prompt}`、`{workspace}`、`{taskId}`，没有 `{prompt}` 时自动追加到末尾 |
-| `maxConcurrentTasks` | `1` | 同时运行任务数，超出排队 |
+| `maxConcurrentTasks` | `1` | 同时运行任务数上限；不同会话/工作区可并行，同一会话或同一工作区同时只跑一个，其余排队 |
 | `taskTimeoutMinutes` | `60` | 单任务超时（分钟），超时终止进程组 |
 | `progressIntervalSeconds` | `5` | 运行中刷新飞书卡片的最小间隔（防限流） |
 | `maxResultChars` | `6000` | 卡片结果展示最大字符数（卡片约 30KB 上限；超过时提示用 `/log` 看全文，日志/通知分条或文件发送不截断） |

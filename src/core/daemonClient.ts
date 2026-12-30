@@ -73,7 +73,7 @@ export class DaemonClient {
   status: Record<string, any> | null = null;
   tasks: {
     tasks: Task[];
-    counts(): { running: number; queued: number };
+    counts(): { running: number; queued: number; pending: number };
     getTask(id: number): Task | undefined;
     getLog(task: Task, maxChars?: number): string;
   };
@@ -89,11 +89,16 @@ export class DaemonClient {
       counts: () => {
         const fromStatus = this.status?.counts;
         if (fromStatus && typeof fromStatus === 'object') {
-          return { running: Number(fromStatus.running) || 0, queued: Number(fromStatus.queued) || 0 };
+          return {
+            running: Number(fromStatus.running) || 0,
+            queued: Number(fromStatus.queued) || 0,
+            pending: Number(fromStatus.pending) || 0,
+          };
         }
         return {
           running: this.tasks.tasks.filter((t) => t.status === 'running').length,
           queued: this.tasks.tasks.filter((t) => t.status === 'queued').length,
+          pending: 0,
         };
       },
       getTask: (id: number) => this.tasks.tasks.find((t) => t.id === id),

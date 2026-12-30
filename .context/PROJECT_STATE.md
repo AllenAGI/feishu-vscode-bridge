@@ -1,9 +1,9 @@
 # PROJECT_STATE.md — feishu-vscode-bridge
 
-**Last updated:** 2026-12-28
+**Last updated:** 2026-12-29
 **Owner:** allen
 **Current phase:** Active
-**Current focus:** 上下文切换后新会话结果回传飞书（v0.26.16）
+**Current focus:** 上下文超限自动切新会话继续处理（v0.26.18）
 
 This is the **project-local** handoff state. Global shared rules, cross-project decisions/lessons and the skill hub live under `~/.agents/brain/` (read `~/.agents/brain/AGENTS.md` first). Read this file at session start and append a handoff at session end with `brain handoff --project . --agent <name> --did "..." --next "..."`.
 
@@ -490,3 +490,20 @@ This is the **project-local** handoff state. Global shared rules, cross-project 
 ### 2026-12-28 · claude
 - Did: 补充 v0.26.17：daemon 重启加载已发出的不过期提交确认卡片时保持 pending，并在飞书重新连上后自动 patch 卡片去掉旧版遗留的「截止」时间文案；新增重启后卡片刷新测试，npm test 108/108、typecheck、build 全过；dist/daemon.js 已重新热拷。
 - Next: 1) 任务 #148 结束后确认 daemon 热重启到 0.26.17；2) 本次提交确认卡片 ask_my866vug_79d1df 不过期，等待点选；3) 下次提交确认卡片应直接无截止时间。
+
+### 2026-12-28 · claude
+- Did: 按用户飞书指令「提交并push」：提交 018b08b（v0.26.14–v0.26.17：上下文切换结果回传、引用投递续聊、提交确认卡片永不过期）并推送到 origin/main；取消已过时的提交确认卡片 ask_my866vug_79d1df；daemon 已热重启到 0.26.17。
+- Next: 1) 验证下一次提交确认卡片显示无截止时间且重启后仍有效；2) 等下次上下文自动切换后确认飞书任务卡显示新会话总结；3) 工作区已干净。
+
+### 2026-12-29 · claude
+- Did: 实现 blocked_by_hook 上下文超限识别与 TaskManager 同卡自动新会话重试；brain 新增 AGENT_BRAIN_DEFER_SWITCH 调用方托管分支；新增测试并通过 npm test 109/109、brain unittest 103/103、typecheck/build
+- Next: 等待飞书桥空闲热重启到 v0.26.18；点击提交确认卡片决定是否 commit/push feishu-vscode-bridge 与 allen-agent-brain 的本次改动
+- Blocker: 无
+
+### 2026-12-29 · claude
+- Did: 飞书桥任务调度改为会话/工作区级串行 + 全局并发上限：pump() 只跳过同一会话（scope|workspace|agent）或同一工作区已占用的排队任务，不同会话/工作区可并行（受 maxConcurrentTasks 限制）；新增并发/同会话阻塞测试，npm test 110/110、typecheck、build 通过；dist/daemon.js/cli.js/extension.js 已热拷扩展目录；本机 maxConcurrentTasks 设为 4 写入 Machine settings（旧 daemon 空闲热重启后生效，重启前临时保持 1 防同会话并发）；taskTimeoutMinutes 本会话前已调为 480
+- Next: 1) 本任务结束后确认 daemon 空闲热重启并加载新调度（日志应出现 v0.26.18 重启），检查 /doctor 并发 4；2) 在 multi_agent_cooperation 与 allen-agent-brain 两个会话同时在跑时验证并行、同会话第 2 条仍排队；3) 工作区含前序 v0.26.18 上下文超限改动及本次并发调度改动，按提交确认卡片处理
+
+### 2026-12-29 · claude
+- Did: 修复任务完成瞬间被热重启打断导致结果/卡片丢失（#185 卡片停在运行中）：Bridge 增加 pendingDeliveries 计数覆盖 onTaskEvent 创建/完成卡片、完成提醒、延后选择卡片全过程；getStatus().counts 在交付未完成期间把 pending 计入 running 并单列 pending（兼容旧扩展只查 running/queued 的热重启判断），daemonClient/extension 同步校验 pending===0；新增桥交付中 busy 测试，npm test 111/111、typecheck、build 通过；已修复 #185 残留卡片并补发结果/提交确认卡片；新 daemon 通过空闲延迟部署脚本（等全部任务空闲 12 秒后拷贝 dist）避免再打断当前任务结果回传
+- Next: 1) 确认本任务与 #189 结束后延迟脚本已拷新 daemon、热重启加载热重启保护；2) 等待提交确认卡片 ask_my9ecqca_d301df 点选后按结果 commit/push；3) 旧 pending ask_my8uv57a_e218cd 无卡片已作废可忽略

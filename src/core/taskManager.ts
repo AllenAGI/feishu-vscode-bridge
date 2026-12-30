@@ -1,9 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { parseAgentLine } from './agentParsers.ts';
+import { findClaudeTranscript } from './localSessions.ts';
 import type { RemoteExecHandle, RemoteExecRequest } from './remoteExec.ts';
 import type { BridgeSettings, Task, TaskInput, TaskStatus, WorkspaceInfo } from './types.ts';
 import { ensureDirSync, tail, truncate, writeFileAtomicSync } from './util.ts';
@@ -26,6 +28,12 @@ interface RunningEntry {
   hookStopped?: boolean;
   /** Plain-text output from the relaunched session (e.g. `claude <prompt>` without stream-json). */
   continuationText?: string;
+  /** The old session hit the context limit and the UserPromptSubmit hook blocked this prompt. */
+  contextOverflow?: { tokens?: number; oldSessionId?: string };
+  /** How many fresh-session auto-retries this task already attempted after context overflow. */
+  contextRetryCount?: number;
+  /** This attempt IS the fresh continuation session after a context overflow. */
+  contextSwitched?: { tokens?: number; fromSessionId?: string };
   finished: boolean;
 }
 
@@ -42,6 +50,7 @@ export interface TaskManagerOptions {
 }
 
 const MAX_STORED_TASKS = 300;
+const MAX_CONTEXT_OVERFLOW_RETRIES = 2;
 
 /** Kill the child and its whole process tree (POSIX process group / Windows taskkill /T). */
 function killProcessTree(child: ChildProcess, pid: number | undefined, force: boolean): void {
@@ -437,12 +446,32 @@ export class TaskManager extends EventEmitter {
     return task;
   }
 
+  /**
+   * Tasks that share a chat/session scope (or resume the same stored session) must run
+   * one at a time, and two tasks must never write the same workspace concurrently.
+   * Different sessions/workspaces can run in parallel up to maxConcurrentTasks.
+   */
+  private taskLaneKey(task: Task): string {
+    const scope = task.scopeId || task.chatId || 'local';
+    return `${scope}|${task.workspace}|${task.agent}`;
+  }
+
   private pump(): void {
     if (this.disposed) return;
     const settings = this.opts.getSettings();
     const max = Math.max(1, Math.min(8, Number(settings.maxConcurrentTasks) || 1));
     while (this.running.size < max) {
-      const next = this.tasks.find((t) => t.status === 'queued');
+      const busyLanes = new Set<string>();
+      const busyWorkspaces = new Set<string>();
+      for (const t of this.tasks) {
+        if (t.status !== 'running') continue;
+        busyLanes.add(this.taskLaneKey(t));
+        busyWorkspaces.add(t.workspace);
+      }
+      const next = this.tasks.find(
+        (t) =>
+          t.status === 'queued' && !busyLanes.has(this.taskLaneKey(t)) && !busyWorkspaces.has(t.workspace),
+      );
       if (!next) break;
       this.startTask(next);
     }
@@ -490,14 +519,30 @@ export class TaskManager extends EventEmitter {
       resumeSessionId ? `会话：续接已有会话 ${resumeSessionId}（未新建会话）` : '会话：新建会话（没有可续接的历史会话）',
     );
 
-    const extraEnv: Record<string, string> = {
+    const extraEnv = this.buildTaskEnv(task);
+    this.spawnAttempt(task, resolved, extraEnv, settings, {});
+  }
+
+  private buildTaskEnv(task: Task): Record<string, string> {
+    return {
       ...(this.opts.extraEnv ? this.opts.extraEnv() : {}),
       NO_COLOR: '1',
       FORCE_COLOR: '0',
       FEISHU_BRIDGE_TASK_ID: String(task.id),
       FEISHU_BRIDGE_WORKSPACE: task.workspace,
+      // The bridge handles context-overflow switches itself (fresh headless session
+      // with a continuation prompt) instead of brain launching an interactive window.
+      ...(task.agent === 'claude' ? { AGENT_BRAIN_DEFER_SWITCH: '1' } : {}),
     };
+  }
 
+  private spawnAttempt(
+    task: Task,
+    resolved: { command: string; args: string[] },
+    extraEnv: Record<string, string>,
+    settings: BridgeSettings,
+    opts: { retryCount?: number; switched?: { tokens?: number; fromSessionId?: string } },
+  ): void {
     // Route to another VS Code window when the chosen workspace belongs to it.
     // Embedded mode: run local when the task has no owning window or belongs to this window.
     // Daemon mode (localWindowId undefined): daemon has no VS Code window, so any task
@@ -514,7 +559,13 @@ export class TaskManager extends EventEmitter {
         this.pump();
         return;
       }
-      const entry: RunningEntry = { stdoutTail: '', stderrTail: '', finished: false };
+      const entry: RunningEntry = {
+        stdoutTail: '',
+        stderrTail: '',
+        finished: false,
+        contextRetryCount: opts.retryCount,
+        contextSwitched: opts.switched,
+      };
       this.running.set(task.id, entry);
       this.startTimeout(task, entry, settings);
       let handle: RemoteExecHandle | undefined;
@@ -572,6 +623,8 @@ export class TaskManager extends EventEmitter {
       stdoutTail: '',
       stderrTail: '',
       finished: false,
+      contextRetryCount: opts.retryCount,
+      contextSwitched: opts.switched,
     };
     this.running.set(task.id, entry);
 
@@ -672,6 +725,24 @@ export class TaskManager extends EventEmitter {
       task.sessionId = parsed.sessionId;
       entry.sessionId = parsed.sessionId;
     }
+    if (parsed.kind === 'context_overflow') {
+      entry.contextOverflow = {
+        tokens: parsed.contextTokens,
+        oldSessionId: parsed.sessionId || entry.sessionId || task.sessionId,
+      };
+      entry.resultIsError = false;
+      entry.errorText = undefined;
+      task.result = undefined;
+      task.error = undefined;
+      const tokens = parsed.contextTokens ? `（约 ${parsed.contextTokens} tokens）` : '';
+      const text = `♻️ 上下文超限${tokens}，已自动切换到新会话继续任务…`;
+      if (task.progress !== text) {
+        task.progress = text;
+        this.recordStep(task, text);
+        this.touchProgress(task);
+      }
+      return;
+    }
     if (parsed.kind === 'hook_stop') {
       entry.hookStopped = true;
       entry.resultIsError = false;
@@ -755,12 +826,95 @@ export class TaskManager extends EventEmitter {
     this.emitTask(task, 'progress');
   }
 
+  private buildContextContinuationPrompt(task: Task, oldSessionId?: string, tokens?: number): string {
+    let transcriptPath: string | undefined;
+    if (oldSessionId && task.agent === 'claude') {
+      try {
+        const projectsRoot = path.join(os.homedir(), '.claude', 'projects');
+        transcriptPath = findClaudeTranscript(oldSessionId, task.workspace, projectsRoot);
+      } catch {
+        transcriptPath = undefined;
+      }
+    }
+    const lines = [
+      '你是接手 claude 工作的 Claude Code 会话。上下文过长自动切换：旧会话已达到上下文阈值，已自动启动本新会话继续处理用户刚才的请求。',
+      tokens ? `旧会话上下文约 ${tokens} tokens。` : '',
+      oldSessionId ? `旧会话 ID：${oldSessionId}` : '',
+      transcriptPath
+        ? `旧会话完整记录（需要核对细节时按需查看/只看末尾，不要整份读入）：${transcriptPath}`
+        : '',
+      '',
+      '用户原始请求：',
+      task.prompt,
+      '',
+      '请先读取项目交接（.context/PROJECT_STATE.md 与最近交接），必要时查看旧会话记录，从中断处继续完成用户请求，不要重复已完成的工作；完成后正常汇报结果。',
+    ];
+    return lines.filter((line) => line !== '').join('\n');
+  }
+
+  private startContextOverflowRetry(task: Task, oldEntry: RunningEntry, settings: BridgeSettings): void {
+    const oldSessionId = oldEntry.contextOverflow?.oldSessionId || oldEntry.sessionId || task.sessionId;
+    const tokens = oldEntry.contextOverflow?.tokens;
+    const retryCount = (oldEntry.contextRetryCount ?? 0) + 1;
+    const prompt = this.buildContextContinuationPrompt(task, oldSessionId, tokens);
+    const tokensLabel = tokens ? `（约 ${tokens} tokens）` : '';
+    task.endedAt = undefined;
+    task.exitCode = undefined;
+    task.result = undefined;
+    task.error = undefined;
+    task.sessionMode = 'new';
+    task.resumedSessionId = undefined;
+    task.sessionId = undefined;
+    task.progress = `♻️ 上下文超限${tokensLabel}，已切换到新会话继续任务…`;
+    this.recordStep(task, `♻️ 上下文超限：自动切换到新会话继续任务（第 ${retryCount} 次）`);
+    this.appendLog(
+      task,
+      `\n===== ${new Date().toISOString()} 上下文超限${tokensLabel}，切换到新会话继续任务（旧会话 ${oldSessionId || '未知'}） =====`,
+    );
+    let resolved: { command: string; args: string[] };
+    try {
+      resolved = this.resolveAgent(task.agent, prompt, task.workspace, task.id, undefined, task.sessionSource);
+    } catch (error) {
+      task.status = 'failed';
+      task.error = `无法准备新会话命令：${String(error)}`;
+      task.endedAt = Date.now();
+      this.saveNow();
+      this.emitTask(task, 'finished');
+      this.pump();
+      return;
+    }
+    const displayArgs = resolved.args.map((a) => (a === prompt ? '<prompt>' : a));
+    this.appendLog(
+      task,
+      `===== ${new Date().toISOString()} 启动（上下文超限后新会话）：${resolved.command} ${displayArgs.join(' ')} =====`,
+    );
+    this.appendLog(task, '会话：上下文超限，自动切换到新会话（未续接旧会话）');
+    this.saveNow();
+    this.emitTask(task, 'updated');
+    this.spawnAttempt(task, resolved, this.buildTaskEnv(task), settings, {
+      retryCount,
+      switched: { tokens, fromSessionId: oldSessionId },
+    });
+  }
+
   private finishTask(task: Task, entry: RunningEntry, code: number | null, signal: NodeJS.Signals | null): void {
     if (entry.finished) return;
     entry.finished = true;
     if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer);
     if (entry.killTimer) clearTimeout(entry.killTimer);
     this.running.delete(task.id);
+
+    if (
+      entry.contextOverflow &&
+      !task.stopRequested &&
+      !task.interrupted &&
+      !task.timedOut &&
+      !entry.spawnError &&
+      (entry.contextRetryCount ?? 0) < MAX_CONTEXT_OVERFLOW_RETRIES
+    ) {
+      this.startContextOverflowRetry(task, entry, this.opts.getSettings());
+      return;
+    }
 
     task.endedAt = Date.now();
     task.exitCode = code;
@@ -782,6 +936,10 @@ export class TaskManager extends EventEmitter {
     } else if (entry.spawnError) {
       status = 'failed';
       task.error = `无法启动 Agent：${entry.spawnError}`;
+    } else if (entry.contextOverflow) {
+      status = 'failed';
+      task.error = `旧会话上下文超限，自动切换到新会话后仍被上下文钩子拦截（已尝试 ${entry.contextRetryCount ?? 0} 次）`;
+      task.result = undefined;
     } else if (code === 0 && !resultIsError) {
       status = 'succeeded';
       const continuation = (entry.continuationText ?? '').trim();
@@ -791,11 +949,19 @@ export class TaskManager extends EventEmitter {
         entry.finalText ||
         (task.agent === 'custom' ? stdoutTail : '')
       ).trim();
-      task.result =
+      let resultText =
         finalResult ||
         (entry.hookStopped
           ? '（已切换新会话继续任务，但新会话没有返回文本输出；发送 /log 查看完整日志）'
           : '(任务完成，无输出)');
+      if (entry.contextSwitched) {
+        const tokens = entry.contextSwitched.tokens;
+        const newId = task.sessionId ? `（新会话 \`${task.sessionId.slice(0, 8)}…\`）` : '';
+        resultText =
+          `♻️ 旧会话上下文超限${tokens ? `（约 ${tokens} tokens）` : ''}，已自动切换到新会话${newId}继续处理。\n\n` +
+          resultText;
+      }
+      task.result = resultText;
       task.error = undefined;
     } else {
       status = 'failed';
@@ -978,6 +1144,7 @@ export class TaskManager extends EventEmitter {
         FEISHU_BRIDGE_TASK_ID: String(parent.id),
         FEISHU_BRIDGE_WORKSPACE: parent.workspace,
         FEISHU_BRIDGE_SIDE_QUESTION: '1',
+        AGENT_BRAIN_DEFER_SWITCH: '1',
       };
       let child: ChildProcess;
       try {

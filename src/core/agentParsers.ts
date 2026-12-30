@@ -1,11 +1,29 @@
 export interface ParsedAgentLine {
-  kind: 'progress' | 'result' | 'error' | 'text' | 'log' | 'hook_stop';
+  kind: 'progress' | 'result' | 'error' | 'text' | 'log' | 'hook_stop' | 'context_overflow';
   text?: string;
   isError?: boolean;
   /** A candidate final message that may be overwritten by later lines. */
   finalText?: string;
   /** Agent session/thread id reported in init/start events (Claude session_id, Codex thread_id). */
   sessionId?: string;
+  /** Context token count parsed from a context-overflow hook block message. */
+  contextTokens?: number;
+}
+
+function contextOverflowTokens(text: string): number | undefined {
+  if (!text) return undefined;
+  const m = /(?:上下文|context)[^\d]{0,8}(\d{3,})\s*tokens/i.exec(text);
+  return m ? Number(m[1]) : undefined;
+}
+
+function isContextOverflowMessage(text: string): boolean {
+  if (!text) return false;
+  if (contextOverflowTokens(text) !== undefined) return true;
+  return (
+    /上下文.{0,20}(?:超过|超限|超出|过长|阈值)/.test(text) ||
+    /(?:已超过阈值|自动切换到新会话|切换到新会话)/.test(text) ||
+    /context.{0,16}(?:limit|window|exceeded|overflow)/i.test(text)
+  );
 }
 
 function basename(p: string): string {
@@ -54,6 +72,16 @@ export function parseClaudeLine(line: string): ParsedAgentLine {
   if (o.type === 'system' && o.subtype === 'informational') {
     const content = typeof o.content === 'string' ? o.content : '';
     const outcome = o.prompt_submit_outcome;
+    const blockedByHook =
+      (outcome && typeof outcome === 'object' && outcome.kind === 'blocked_by_hook') ||
+      /^UserPromptSubmit operation blocked by hook[:：]/i.test(content.trim());
+    if (blockedByHook && isContextOverflowMessage(content)) {
+      const out: ParsedAgentLine = { kind: 'context_overflow', text: content };
+      const tokens = contextOverflowTokens(content);
+      if (tokens !== undefined) out.contextTokens = tokens;
+      if (typeof o.session_id === 'string' && o.session_id) out.sessionId = o.session_id;
+      return out;
+    }
     const stoppedByHook =
       (outcome && typeof outcome === 'object' && outcome.kind === 'stopped_by_hook') ||
       /^Operation stopped by hook[:：]/i.test(content.trim());
@@ -66,6 +94,16 @@ export function parseClaudeLine(line: string): ParsedAgentLine {
   if (o.type === 'result') {
     const text = typeof o.result === 'string' ? o.result : '';
     const ending = o.prompt_ending;
+    const blockedByHook =
+      (ending && typeof ending === 'object' && ending.kind === 'blocked_by_hook') ||
+      /^UserPromptSubmit operation blocked by hook[:：]/i.test(text.trim());
+    if (blockedByHook && isContextOverflowMessage(text)) {
+      const out: ParsedAgentLine = { kind: 'context_overflow', text };
+      const tokens = contextOverflowTokens(text);
+      if (tokens !== undefined) out.contextTokens = tokens;
+      if (typeof o.session_id === 'string' && o.session_id) out.sessionId = o.session_id;
+      return out;
+    }
     const stoppedByHook =
       (ending && typeof ending === 'object' && ending.kind === 'stopped_by_hook') ||
       /^Operation stopped by hook[:：]/i.test(text.trim());

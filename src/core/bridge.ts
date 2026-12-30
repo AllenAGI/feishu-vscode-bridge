@@ -60,7 +60,7 @@ import { byteLength, chunkText, ensureDirSync, firstLine, formatClock, formatDur
 import { normalizeVoiceCommand, transcribeAudioBuffer } from './voice.ts';
 import type { QuotedDeliveryRequest, QuotedDeliveryResult } from './types.ts';
 
-export const BRIDGE_VERSION = '0.26.17';
+export const BRIDGE_VERSION = '0.26.18';
 
 const AGENT_CHOICES = ['claude', 'codex', 'antigravity', 'custom'];
 
@@ -222,6 +222,8 @@ export class Bridge {
   private replyWatches = new Map<string, ReplyWatch>();
   private replyWatchTimer: NodeJS.Timeout | undefined;
   private replyWatchPolling = false;
+  /** In-flight task-event deliveries (card patch/result/alert/deferred ask); hot restart must wait for these. */
+  private pendingDeliveries = 0;
 
   constructor(opts: BridgeOptions) {
     this.opts = opts;
@@ -1225,6 +1227,7 @@ export class Bridge {
 
   private async onTaskEvent(task: Task, kind: string): Promise<void> {
     if (this.closing) return;
+    this.pendingDeliveries += 1;
     try {
       if (kind === 'created') {
         const init = this.sendInitialCard(task);
@@ -1251,6 +1254,8 @@ export class Bridge {
       }
     } catch (error) {
       this.log(`任务 #${task.id} 卡片更新出错：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      this.pendingDeliveries = Math.max(0, this.pendingDeliveries - 1);
     }
   }
 
@@ -4482,6 +4487,7 @@ export class Bridge {
   getStatus(): Record<string, unknown> {
     const settings = this.opts.getSettings();
     const counts = this.tasks.counts();
+    const pending = this.pendingDeliveries;
     const workspaces = this.opts.getWorkspaces();
     return {
       ok: true,
@@ -4498,7 +4504,10 @@ export class Bridge {
       allowedOpenIds: this.allowedIds(settings),
       workspaces,
       defaultWorkspace: workspaces[0]?.path ?? null,
-      counts,
+      // Count in-flight result/card/ask deliveries as "running" so an idle hot restart
+      // (including an older extension host that only checks running/queued) cannot kill
+      // the daemon mid-delivery and leave a finished task's card stuck at 运行中.
+      counts: { ...counts, running: counts.running + pending, pending },
       apiPort: this.apiServer?.port ?? null,
       daemon: !!this.opts.daemon,
       canNotify: this.canNotify(),

@@ -31,6 +31,14 @@
   - 飞书桥：`agentParsers.ts` 识别 `blocked_by_hook` 的上下文超限消息（兼容旧格式）为 `context_overflow`；`TaskManager` 收到后不把阻断文案当最终结果，而是在原任务卡里自动启动全新 Claude 会话（不续接旧会话），把用户原始请求、旧会话 token 数/ID 和旧 transcript 路径写进续接 prompt（可被 session alias 识别），新会话完成后在原卡片回传，并在结果开头明确标注「♻️ 旧会话上下文超限（约 N tokens），已自动切换到新会话继续处理」。会话映射更新到新会话，后续引用/续聊自动走新会话；新会话仍被拦截则明确报错而不是展示 hook 文案。
 - 验证：新增 brain defer-switch 测试与飞书桥 parser/TaskManager 自动重试测试；brain `unittest` 103/103、bridge `npm test` 109/109、typecheck、build 通过；版本 0.26.18。
 
+**需要选择的选择卡片强提醒（v0.26.19）**
+
+- 背景：选择卡片（`ask` / `AskUserQuestion` / 提交确认等）如果只在群里普通发送，容易被消息流淹没或漏掉。
+- 实现：所有选择卡片发送后自动发起飞书加急（`im.message.urgentApp / urgentSms / urgentPhone`），默认 `feishuBridge.askUrgentMode: "phone"`，按「电话 → 短信 → 应用内」逐级回退（可设为 `sms` / `app` / `off`）。
+- 回退：如果群内加急因权限/额度失败，会补发一张同样的选择卡片到每个 `allowedOpenIds` 用户单聊并再次尝试加急，确保用户直接收到提醒；仍失败时至少单聊卡片本身会正常送达。
+- 已验证加急 API 调用路径；当前飞书应用尚未开通加急权限（`im:message.urgent` / `:sms` / `:phone` 及对应 `_send`），开通并发布应用版本后电话/短信/应用内加急才会真正生效，在此之前会走单聊补发兜底。
+- 新增测试：`ask` 卡片默认触发 phone 加急、phone 失败回退 sms、三级全失败补发单聊卡片并再次加急；`npm test` 112/112、typecheck、build 通过；版本 0.26.19。
+
 **提交确认选择卡片不再过期（v0.26.17）**
 
 - 问题：任务结束后推送的「是否提交当前改动？」选择卡片默认 540 秒截止，用户稍晚点选就提示已过期，无法再确认提交/推送。
@@ -68,7 +76,7 @@
 
 **Agent 需要你决策时推送可点选择卡片（v0.26.0）**
 
-- **给 Agent 的决策选项 = 飞书可点选择卡片**：新增本地 API `POST /ask`、`GET /ask/:id`、`GET /asks`、`POST /ask/:id/cancel` 与 CLI `feishu-bridge ask "<问题>" --option "选项1" --option "选项2"`。卡片显示问题、补充说明（`--detail` / `--body`）和每个选项（`--option "标签|说明"`，最多 8 个）；点击按钮会走现有卡片回调 `card.action.trigger`（`act: "ask"`），桥校验 `allowedOpenIds` 后把选择结果写回等待中的请求，并把卡片原地更新为「✅ 已选择 / ⌛ 已过期 / 🚫 已取消」（镜像到多个目标群的卡片副本也会同步更新）。等待超时默认 540 秒（`--timeout` 1–1800 秒，`--timeout 0` 表示不过期；提交确认类问题自动不过期；超时 CLI 退出码 3、取消退出码 4）；`--no-wait` 只发卡片返回选择 ID，`ask-status <选择ID>` 查询状态；`--workspace` 默认取 `FEISHU_BRIDGE_WORKSPACE` 或当前目录，任务内调用（带 `FEISHU_BRIDGE_TASK_ID`）会同时投到该任务所在聊天；也可用 `--target oc_xxx|ou_xxx` 指定聊天。选择记录持久化在 `data/asks.json`，重启后未完成的旧选择标记为过期。
+- **给 Agent 的决策选项 = 飞书可点选择卡片**：新增本地 API `POST /ask`、`GET /ask/:id`、`GET /asks`、`POST /ask/:id/cancel` 与 CLI `feishu-bridge ask "<问题>" --option "选项1" --option "选项2"`。卡片显示问题、补充说明（`--detail` / `--body`）和每个选项（`--option "标签|说明"`，最多 8 个）；点击按钮会走现有卡片回调 `card.action.trigger`（`act: "ask"`），桥校验 `allowedOpenIds` 后把选择结果写回等待中的请求，并把卡片原地更新为「✅ 已选择 / ⌛ 已过期 / 🚫 已取消」（镜像到多个目标群的卡片副本也会同步更新）。等待超时默认 540 秒（`--timeout` 1–1800 秒，`--timeout 0` 表示不过期；提交确认类问题自动不过期；超时 CLI 退出码 3、取消退出码 4）；`--no-wait` 只发卡片返回选择 ID，`ask-status <选择ID>` 查询状态；`--workspace` 默认取 `FEISHU_BRIDGE_WORKSPACE` 或当前目录，任务内调用（带 `FEISHU_BRIDGE_TASK_ID`）会同时投到该任务所在聊天；也可用 `--target oc_xxx|ou_xxx` 指定聊天。选择记录持久化在 `data/asks.json`，重启后未完成的旧选择标记为过期。选择卡片发送后自动发飞书加急强提醒（`askUrgentMode` 默认 `phone → sms → app`，群内失败时补发用户单聊卡片并重试加急）。
 - **Claude Code 的 AskUserQuestion 自动转到飞书**：新增 PreToolUse Hook `scripts/feishu-ask-hook.py`（`install-local.sh` 会复制到 `~/.claude/hooks/` 并幂等写入 `~/.claude/settings.json` 的 `PreToolUse` matcher `AskUserQuestion`，保留已有 hook 并备份）。当 Claude Code 在 VS Code 聊天或终端里要问你问题（带选项的 `AskUserQuestion`）时，Hook 调用 `feishu-bridge ask` 把问题与选项推成飞书选择卡片并等待点击；用户点选后返回 `permissionDecision: deny` + `permissionDecisionReason`（含所选选项），模型据此直接继续，不再停在本地选择框上。等待默认 180 秒（可用 `FEISHU_ASK_HOOK_TIMEOUT` 调整）；超时/桥不可用/多选问题会自动静默回退到本地 AskUserQuestion 界面。
 - **其他 Agent（Codex / Antigravity / 自定义）**：在需要用户决策时运行 `feishu-bridge ask`（Bash/Shell 工具建议把超时设为 600000ms），命令会阻塞到用户点选并把所选标签打印到 stdout（`用户已在飞书选择：…`）；也可用 `--json` 获取原始结果。
 - 说明：卡片按钮回调复用现有长连接事件；`ask` 的 Web/API 逻辑在 daemon / 扩展核心中，v0.26.0 装入后执行核心热重启即生效（Hook / CLI 本身即刻生效）。`/doctor` 新增待选择卡片统计，`/help` 增加提示。
@@ -451,6 +459,7 @@ feishu-bridge --profile studio setup   # 独立的第二个机器人（独立配
 | `notifyVsCodeTaskEvents` | `failures` | VS Code 自带任务：`off` / `failures` / `all` |
 | `keepSessionHistory` | `true` | 按「飞书会话 + 工作区 + Agent」记住 Claude/Codex 会话 id，后续任务自动 `--resume` 续接上下文 |
 | `transcribeVoice` | `true` | 飞书语音消息本地 faster-whisper 转写后当文字处理 |
+| `askUrgentMode` | `phone` | 选择卡片发飞书加急强提醒：`phone`（回退短信/应用内）/ `sms`（回退应用内）/ `app`（仅应用内）/ `off`；群内失败时补发用户单聊卡片并加急 |
 | `notifyFinishMinSeconds` | `10` | 仅当某个通知群**没有收到**任务卡片时，运行超过该秒数的任务在完成/失败时补发顶层完成提醒（任务卡片已到达的群不再重复发同内容消息；`0` = 全部结束任务都检查） |
 | `deliverQuotedToVsCodeChat` | `true` | 引用完成通知卡时投递：VS Code Claude 卡写入该会话活跃 Claude 聊天进程 stdin 显示在原聊天界面（不开终端）；终端 Claude 卡 idle 的 VS Code 集成终端直接 `sendText`，其它情况经本地跨会话消息通道投递到原终端会话（需 `~/.claude/settings.json` 的 `crossSessionInbound: "accept"`）；终端 Codex 卡用 `codex queue` 投递到原终端会话；找不到原会话/失败自动回退后台任务 |
 | `terminalWorkspace` | `""` | `terminal-cli` 虚拟工作区目录（留空 = 最近终端 Hook 的 cwd → 主目录） |

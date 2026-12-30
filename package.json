@@ -2,7 +2,7 @@
   "name": "agent-feishu-bridge",
   "displayName": "Agent 飞书桥 (Feishu Bridge)",
   "description": "飞书 ↔ VS Code 双向通信：在飞书里派发 Agent 任务到 VS Code 工作区并实时回传状态；在 VS Code / 命令行把状态提醒推送到飞书。",
-  "version": "0.26.18",
+  "version": "0.26.19",
   "publisher": "allen-local",
   "license": "MIT",
   "engines": {
@@ -336,6 +336,23 @@
           },
           "default": [],
           "description": "额外的通知群 chat_id（oc_ 开头）或 open_id 列表。群聊通知默认开启：允许的用户在群里和机器人互动会自动加入并绑定该群当前 /ws 工作区（只收该工作区所有 Agent / 任务）；/notify off 可持久关闭某群，/notify on 恢复。"
+        },
+        "feishuBridge.askUrgentMode": {
+          "type": "string",
+          "enum": [
+            "phone",
+            "sms",
+            "app",
+            "off"
+          ],
+          "enumDescriptions": [
+            "电话加急（回退短信/应用内；消耗企业加急额度）",
+            "短信加急（回退应用内；消耗企业加急额度）",
+            "应用内加急",
+            "不发送加急提醒"
+          ],
+          "default": "phone",
+          "description": "需要用户做选择的选择卡片（ask / AskUserQuestion / 提交确认）发送后，对卡片消息发起飞书加急强提醒；失败时逐级回退并在必要时补发到用户单聊。"
         },
         "feishuBridge.notifyFinishMinSeconds": {
           "type": "number",

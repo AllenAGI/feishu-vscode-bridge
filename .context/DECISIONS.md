@@ -274,3 +274,10 @@ Entry format:
 **Context:** 用户要求提交指令不要设置过期时间；此前默认 540 秒过期导致稍晚无法点选提交/推送。
 **Decision:** 提交确认类选择卡片不设置过期时间：CLI 与执行核心强制 timeoutSeconds=0/expiresAt=0，卡片不显示截止；ask --timeout 0 可让任意卡片不过期；已发出的不过期提交卡片在 daemon 重启后保持待选择。
 **Trade-offs accepted:** 提交确认卡片会长期留在聊天里直到用户点选或手动取消；仅提交确认类与显式 --timeout 0 适用，其他提问仍默认 540 秒过期。
+
+## DR-038 — 需要用户选择的选择卡片发飞书加急强提醒（v0.26.19） (2026-12-29)
+
+**Status:** Accepted
+**Context:** 用户反馈需要选择的消息没有强提醒，否则在飞书收不到。
+**Decision:** 所有选择卡片（ask / AskUserQuestion / 提交确认）发送后自动对卡片消息发起飞书加急：默认 feishuBridge.askUrgentMode=phone，按 phone→sms→app 逐级回退；群内加急全部失败时补发同样的选择卡片到每个 allowedOpenIds 用户单聊并再次尝试加急；askUrgentMode 可设 off/sms/app。
+**Trade-offs accepted:** 电话/短信加急消耗企业额度且默认会来电；当前飞书应用尚未开通 im:message.urgent 相关权限，实测 99991672，需在开放平台开通并发布后加急才生效；在开通前所有选择卡片会走单聊补发兜底（普通消息通知）。

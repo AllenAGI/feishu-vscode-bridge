@@ -507,3 +507,11 @@ This is the **project-local** handoff state. Global shared rules, cross-project 
 ### 2026-12-29 · claude
 - Did: 修复任务完成瞬间被热重启打断导致结果/卡片丢失（#185 卡片停在运行中）：Bridge 增加 pendingDeliveries 计数覆盖 onTaskEvent 创建/完成卡片、完成提醒、延后选择卡片全过程；getStatus().counts 在交付未完成期间把 pending 计入 running 并单列 pending（兼容旧扩展只查 running/queued 的热重启判断），daemonClient/extension 同步校验 pending===0；新增桥交付中 busy 测试，npm test 111/111、typecheck、build 通过；已修复 #185 残留卡片并补发结果/提交确认卡片；新 daemon 通过空闲延迟部署脚本（等全部任务空闲 12 秒后拷贝 dist）避免再打断当前任务结果回传
 - Next: 1) 确认本任务与 #189 结束后延迟脚本已拷新 daemon、热重启加载热重启保护；2) 等待提交确认卡片 ask_my9ecqca_d301df 点选后按结果 commit/push；3) 旧 pending ask_my8uv57a_e218cd 无卡片已作废可忽略
+
+### 2026-12-29 · claude
+- Did: 按飞书选择卡片「提交并推送」提交 cee6295（会话/工作区并发调度、blocked_by_hook 上下文超限续跑、热重启结果回传保护；9 文件 +457/-16）并推送 origin/main（018b08b..cee6295）；npm test 111/111、typecheck、build 过
+- Next: 等待当前任务 #189 等空闲后延迟脚本部署新 daemon 并热重启生效；后续可在两个会话同时跑任务验证并行与同会话排队
+
+### 2026-12-29 · claude
+- Did: 实现选择卡片强提醒（v0.26.19）：新增 askUrgentMode 设置与 OpenApiTransport.urgentMessage（urgentApp/urgentSms/urgentPhone），Bridge 在所有选择卡片发送后按 phone→sms→app 加急；群内加急失败时补发卡片到 allowedOpenIds 单聊并重试加急；更新 README/package.json 0.26.19（兼容另一会话的 0.26.18）；新增 3 类测试，npm test 112/112、typecheck、build 通过；dist/daemon.js 已热拷，等空闲重启。实测飞书应用缺 im:message.urgent(:sms/:phone) 权限（99991672），已用 Windows Chrome 打开授权页待用户开通发布；发了 2 条单聊权限测试消息。
+- Next: 1) 用户在开放平台开通 im:message.urgent / app_send / sms / sms_send / phone / phone_send 并发布应用版本后重试加急；2) 空闲后确认 daemon 热重启到 0.26.19；3) 下次选择卡片验证强提醒/单聊兜底，并确认工作区 v0.26.19 改动是否提交。

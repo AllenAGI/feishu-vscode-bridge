@@ -105,7 +105,12 @@ export interface BridgeSettings {
   transcribeVoice: boolean;
   /** Directory for the virtual `terminal-cli` workspace (optional; empty = terminal hook cwd → home). */
   terminalWorkspace?: string;
+  /** Strong reminder level for choice cards (Feishu urgent/加急); phone → sms → app fallback. */
+  askUrgentMode: AskUrgentMode;
 }
+
+export type AskUrgentKind = 'app' | 'sms' | 'phone';
+export type AskUrgentMode = 'off' | AskUrgentKind;
 
 export interface IncomingMessage {
   messageId: string;
@@ -155,6 +160,8 @@ export interface Transport {
   sendCard(target: SendTarget, card: object): Promise<string | undefined>;
   replyCard(messageId: string, card: object, opts?: { replyInThread?: boolean }): Promise<string | undefined>;
   patchCard(messageId: string, card: object): Promise<void>;
+  /** Send a Feishu urgent (加急) reminder for a message to the given users (open_id). */
+  urgentMessage?(messageId: string, userIds: string[], kind: AskUrgentKind): Promise<void>;
   /** Upload a file (log / long output) and send it as a file message. Optional: mock/older transports may not support it. */
   sendFile?(target: SendTarget, file: { buffer: Buffer; fileName: string }): Promise<string | undefined>;
   downloadMessageAudio?(messageId: string, fileKey: string): Promise<Buffer>;
@@ -347,4 +354,5 @@ export const DEFAULT_SETTINGS: BridgeSettings = {
   deliverQuotedToVsCodeChat: true,
   transcribeVoice: true,
   terminalWorkspace: '',
+  askUrgentMode: 'phone',
 };

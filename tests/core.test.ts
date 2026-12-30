@@ -4980,6 +4980,15 @@ test('bridge: ask choice card sends buttons, resolves on click and handles timeo
   assert.equal(actions.length, 2);
   assert.deepEqual(actions[0].value, { act: 'ask', askId, optionId: 'opt_1', index: 0 });
   assert.deepEqual(actions[1].value, { act: 'ask', askId, optionId: 'opt_2', index: 1 });
+  // Choice cards trigger a strong Feishu urgent reminder by default (phone → sms → app).
+  await waitFor(
+    () => mock.urgentCalls.some((c) => c.messageId === created.body.ask.messageIds[0] && c.ok),
+    3000,
+    'ask card urgent reminder',
+  );
+  const firstUrgent = mock.urgentCalls.find((c) => c.messageId === created.body.ask.messageIds[0])!;
+  assert.equal(firstUrgent.kind, 'phone');
+  assert.deepEqual(firstUrgent.userIds, ['ou_owner']);
 
   const unauth = await mock.injectAction({
     operatorOpenId: 'ou_stranger',
@@ -5076,6 +5085,78 @@ test('bridge: ask choice card sends buttons, resolves on click and handles timeo
     5000,
     'cancelled card patch',
   );
+  await bridge.dispose();
+});
+
+test('bridge: ask urgent reminder falls back through sms/app and to a direct chat card', async () => {
+  const { bridge, mock, ws } = await startBridge();
+  // Phone urgent fails → sms succeeds; no direct-chat copy needed.
+  mock.urgentFailures.add('phone');
+  const r1 = await bridge.ask({
+    question: '强提醒测试1',
+    options: ['A', 'B'],
+    workspace: ws,
+    target: 'oc_group_chat',
+    wait: false,
+    timeoutSeconds: 60,
+  });
+  const card1 = r1.ask.messageIds[0];
+  await waitFor(
+    () => mock.urgentCalls.some((c) => c.messageId === card1 && c.kind === 'sms' && c.ok),
+    3000,
+    'sms urgent fallback',
+  );
+  assert.deepEqual(
+    mock.urgentCalls.filter((c) => c.messageId === card1).map((c) => c.kind),
+    ['phone', 'sms'],
+  );
+  assert.ok(
+    !mock.records.some((r) => r.kind === 'send' && r.target?.receiveIdType === 'open_id' && /强提醒测试1/.test(cardText(r.card))),
+    'no direct copy when urgent succeeds on the group card',
+  );
+
+  // All urgent levels fail on the group card → send a direct chat copy and urgent it there.
+  mock.urgentFailures.clear();
+  mock.urgentFailCount = 3;
+  const before = mock.records.length;
+  const r2 = await bridge.ask({
+    question: '强提醒测试2',
+    options: ['A', 'B'],
+    workspace: ws,
+    target: 'oc_group_chat_2',
+    wait: false,
+    timeoutSeconds: 60,
+  });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some(
+          (r) =>
+            r.kind === 'send' &&
+            r.target?.receiveIdType === 'open_id' &&
+            r.target?.receiveId === 'ou_owner' &&
+            /强提醒测试2/.test(cardText(r.card)),
+        ),
+    3000,
+    'direct chat fallback card',
+  );
+  const direct = mock.records
+    .slice(before)
+    .find(
+      (r) =>
+        r.kind === 'send' &&
+        r.target?.receiveIdType === 'open_id' &&
+        /强提醒测试2/.test(cardText(r.card)),
+    )!;
+  await waitFor(
+    () => mock.urgentCalls.some((c) => c.messageId === direct.messageId && c.kind === 'phone' && c.ok),
+    3000,
+    'direct chat urgent',
+  );
+  const groupCalls = mock.urgentCalls.filter((c) => c.messageId === r2.ask.messageIds[0]);
+  assert.deepEqual(groupCalls.map((c) => c.kind), ['phone', 'sms', 'app']);
+  assert.ok(groupCalls.every((c) => !c.ok));
   await bridge.dispose();
 });
 

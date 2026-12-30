@@ -45,6 +45,8 @@ import type {
   AskOption,
   AskRecord,
   AskSummary,
+  AskUrgentKind,
+  AskUrgentMode,
   BridgeSettings,
   ConnectionState,
   IncomingMessage,
@@ -60,7 +62,7 @@ import { byteLength, chunkText, ensureDirSync, firstLine, formatClock, formatDur
 import { normalizeVoiceCommand, transcribeAudioBuffer } from './voice.ts';
 import type { QuotedDeliveryRequest, QuotedDeliveryResult } from './types.ts';
 
-export const BRIDGE_VERSION = '0.26.18';
+export const BRIDGE_VERSION = '0.26.19';
 
 const AGENT_CHOICES = ['claude', 'codex', 'antigravity', 'custom'];
 
@@ -2553,6 +2555,94 @@ export class Bridge {
         `发送选择卡片失败：${lastError instanceof Error ? lastError.message : String(lastError ?? '没有目标')}`,
       );
     }
+    void this.sendAskStrongReminder(record).catch((error) => {
+      this.log(`选择卡片 ${record.id} 强提醒异常：${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+
+  private askUrgentKinds(mode: AskUrgentMode | undefined): AskUrgentKind[] {
+    if (mode === 'off') return [];
+    if (mode === 'sms') return ['sms', 'app'];
+    if (mode === 'app') return ['app'];
+    return ['phone', 'sms', 'app'];
+  }
+
+  private urgentKindLabel(kind: AskUrgentKind): string {
+    return kind === 'phone' ? '电话' : kind === 'sms' ? '短信' : '应用内';
+  }
+
+  /**
+   * Choice cards need a hard-to-miss reminder: apply Feishu urgent (加急) to the card
+   * message. If urgent fails on the group card (permission/quota), fall back to a direct
+   * bot-chat copy to each allowed user and try urgent there too.
+   */
+  private async sendAskStrongReminder(record: AskRecord): Promise<void> {
+    const settings = this.opts.getSettings();
+    const kinds = this.askUrgentKinds(settings.askUrgentMode ?? 'phone');
+    if (!kinds.length) return;
+    const transport = this.transport;
+    if (!transport?.urgentMessage || !this.isOnline()) return;
+    const allowed = this.allowedIds(settings);
+    const primary = record.messages[0];
+    if (!primary) return;
+    const recipients =
+      primary.receiveIdType === 'open_id' ? [primary.receiveId] : [...new Set(allowed)].filter(Boolean);
+    if (!recipients.length) {
+      this.log(`选择卡片 ${record.id} 需要强提醒，但没有可用的 allowedOpenIds 作为接收人`);
+      return;
+    }
+    const failures: string[] = [];
+    for (const kind of kinds) {
+      try {
+        await transport.urgentMessage(primary.messageId, recipients, kind);
+        this.log(
+          `已为选择卡片 ${record.id} 发送${this.urgentKindLabel(kind)}加急强提醒（${recipients.join(', ')}）`,
+        );
+        return;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        failures.push(`${this.urgentKindLabel(kind)}：${message}`);
+        this.log(`选择卡片 ${record.id} ${this.urgentKindLabel(kind)}加急失败：${message}`);
+      }
+    }
+    if (record.status !== 'pending') return;
+    const directTargets = allowed.filter(
+      (openId) => !record.messages.some((m) => m.receiveIdType === 'open_id' && m.receiveId === openId),
+    );
+    if (!directTargets.length) return;
+    for (const openId of directTargets) {
+      if (record.status !== 'pending') return;
+      try {
+        const messageId = await transport.sendCard(
+          { receiveId: openId, receiveIdType: 'open_id' },
+          this.renderAskCard(record),
+        );
+        if (!messageId) continue;
+        record.messages.push({ receiveId: openId, receiveIdType: 'open_id', messageId });
+        this.saveAsks();
+        let reminded = false;
+        for (const kind of kinds) {
+          try {
+            await transport.urgentMessage(messageId, [openId], kind);
+            this.log(
+              `选择卡片 ${record.id} 已补发到用户单聊并发送${this.urgentKindLabel(kind)}加急强提醒（${openId}）`,
+            );
+            reminded = true;
+            break;
+          } catch (error) {
+            this.log(
+              `选择卡片 ${record.id} 单聊${this.urgentKindLabel(kind)}加急失败：${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+        if (!reminded) this.log(`选择卡片 ${record.id} 已补发到用户单聊（加急均失败）`);
+      } catch (error) {
+        this.log(
+          `选择卡片 ${record.id} 补发用户单聊失败：${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    this.log(`选择卡片 ${record.id} 群内加急均失败，已尝试补发单聊（${failures.join('；')}）`);
   }
 
   private armAskTimeout(ask: AskRecord): void {

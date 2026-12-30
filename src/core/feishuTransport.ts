@@ -3,6 +3,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type {
+  AskUrgentKind,
   CardAction,
   CardActionResponse,
   ConnectionState,
@@ -891,6 +892,36 @@ export class OpenApiTransport implements Transport {
         }),
       this.retryOptions(),
     );
+  }
+
+  async urgentMessage(messageId: string, userIds: string[], kind: AskUrgentKind): Promise<void> {
+    const ids = [...new Set(userIds.map((id) => String(id).trim()).filter(Boolean))];
+    if (!ids.length) throw new Error('没有可加急的用户 open_id');
+    const label = kind === 'phone' ? '电话' : kind === 'sms' ? '短信' : '应用内';
+    const payload = {
+      path: { message_id: messageId },
+      params: { user_id_type: 'open_id' as const },
+      data: { user_id_list: ids },
+    };
+    const resp: any = await runWithRetry(
+      `飞书${label}加急`,
+      () =>
+        this.timedApi(`飞书${label}加急`, async () => {
+          const result =
+            kind === 'phone'
+              ? await this.client.im.message.urgentPhone(payload)
+              : kind === 'sms'
+                ? await this.client.im.message.urgentSms(payload)
+                : await this.client.im.message.urgentApp(payload);
+          this.checkResp(result, '消息加急');
+          return result;
+        }),
+      this.retryOptions(),
+    );
+    const invalid = resp?.data?.invalid_user_id_list;
+    if (Array.isArray(invalid) && invalid.length) {
+      throw new Error(`加急接收人无效：${invalid.join(', ')}`);
+    }
   }
 
   async stop(): Promise<void> {

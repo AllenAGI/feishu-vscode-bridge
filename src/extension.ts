@@ -434,6 +434,10 @@ function readSettings(appSecret: string): BridgeSettings {
     deliverQuotedToVsCodeChat: cfg.get<boolean>('deliverQuotedToVsCodeChat', true) !== false,
     transcribeVoice: cfg.get<boolean>('transcribeVoice', true) !== false,
     terminalWorkspace: String(cfg.get<string>('terminalWorkspace', '') ?? '').trim(),
+    askUrgentMode: (() => {
+      const mode = String(cfg.get<string>('askUrgentMode', DEFAULT_SETTINGS.askUrgentMode) ?? '');
+      return (['off', 'app', 'sms', 'phone'].includes(mode) ? mode : DEFAULT_SETTINGS.askUrgentMode) as BridgeSettings['askUrgentMode'];
+    })(),
   };
 }
 

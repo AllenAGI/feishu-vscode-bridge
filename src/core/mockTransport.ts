@@ -1,5 +1,6 @@
 import { appendOutbox, mockOutboxPath } from './feishuTransport.ts';
 import type {
+  AskUrgentKind,
   CardAction,
   CardActionResponse,
   ConnectionState,
@@ -26,6 +27,10 @@ export class MockTransport implements Transport {
   dataDir: string;
   log: (line: string) => void;
   records: MockRecord[] = [];
+  urgentCalls: Array<{ messageId: string; userIds: string[]; kind: AskUrgentKind; ok: boolean }> = [];
+  urgentFailures = new Set<AskUrgentKind>();
+  /** Fail the next N urgent calls regardless of kind (tests for fallback chains). */
+  urgentFailCount = 0;
   private seq = 0;
   private messageHandler?: (msg: IncomingMessage) => void | Promise<void>;
   private actionHandler?: (action: CardAction) => Promise<CardActionResponse>;
@@ -105,6 +110,15 @@ export class MockTransport implements Transport {
   async patchCard(messageId: string, card: object): Promise<void> {
     this.record({ at: Date.now(), kind: 'patch', messageId, card });
     this.log(`[mock] patch ${messageId} | ${cardTitle(card)}`);
+  }
+
+  async urgentMessage(messageId: string, userIds: string[], kind: AskUrgentKind): Promise<void> {
+    const forced = this.urgentFailCount > 0;
+    if (forced) this.urgentFailCount -= 1;
+    const fail = forced || this.urgentFailures.has(kind);
+    this.urgentCalls.push({ messageId, userIds: [...userIds], kind, ok: !fail });
+    if (fail) throw new Error(`模拟${kind}加急失败`);
+    this.log(`[mock] urgent ${kind} ${messageId} -> ${userIds.join(',')}`);
   }
 
   /** Fake audio bytes returned for Feishu voice messages in tests. */

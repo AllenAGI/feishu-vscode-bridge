@@ -84,6 +84,9 @@ export function normalizeBridgeSettings(raw: unknown): BridgeSettings {
     deliverQuotedToVsCodeChat: r.deliverQuotedToVsCodeChat !== false,
     transcribeVoice: r.transcribeVoice !== false,
     terminalWorkspace: String(r.terminalWorkspace ?? '').trim(),
+    askUrgentMode: ['off', 'app', 'sms', 'phone'].includes(String(r.askUrgentMode))
+      ? (String(r.askUrgentMode) as BridgeSettings['askUrgentMode'])
+      : DEFAULT_SETTINGS.askUrgentMode,
   };
 }
 

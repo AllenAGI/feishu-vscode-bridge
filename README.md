@@ -31,6 +31,12 @@
   - 飞书桥：`agentParsers.ts` 识别 `blocked_by_hook` 的上下文超限消息（兼容旧格式）为 `context_overflow`；`TaskManager` 收到后不把阻断文案当最终结果，而是在原任务卡里自动启动全新 Claude 会话（不续接旧会话），把用户原始请求、旧会话 token 数/ID 和旧 transcript 路径写进续接 prompt（可被 session alias 识别），新会话完成后在原卡片回传，并在结果开头明确标注「♻️ 旧会话上下文超限（约 N tokens），已自动切换到新会话继续处理」。会话映射更新到新会话，后续引用/续聊自动走新会话；新会话仍被拦截则明确报错而不是展示 hook 文案。
 - 验证：新增 brain defer-switch 测试与飞书桥 parser/TaskManager 自动重试测试；brain `unittest` 103/103、bridge `npm test` 109/109、typecheck、build 通过；版本 0.26.18。
 
+**同工作区/同会话运行中消息改为 Side question（v0.26.21）**
+
+- 按用户要求调整：同一工作区、同一会话（同一群/话题，或共享同一 Agent 会话）已有任务运行时，之后发的普通消息（含询问进度/状态）都作为只读 **Side question** 处理，立即在单独卡片回答，不再排在队列里等主任务结束；不同工作区或不同会话仍保持现有任务队列/并发调度逻辑。
+- 实现：`Bridge` 新增 `runningTaskInSameSession(scope, workspacePath, agent)`（按工作区+Agent+同 scope 或共享 session id 匹配运行中任务），`handleText` 在入队前命中则走 `handleSideQuestion`；更新 `/help` 与 `/btw` 用法提示、README 说明。
+- 验证：更新「同会话运行中消息走 Side question」测试并新增「不同工作区/会话仍正常排队」测试；`npm test` 113/113、typecheck、build 通过；版本 0.26.21。
+
 **恢复任务完成顶层消息提醒（v0.26.20）**
 
 - 问题：此前为了避免与原任务卡片重复，`sendCompletionAlert` 只在通知群**没有收到任务卡片**时才补发顶层提醒；正常任务的卡片就在原群，导致任务完成只剩卡片原地状态变化（飞书 patch 不触发新消息通知），用户收不到完成提醒。
@@ -161,7 +167,7 @@
 
 **Side question + 长任务完成提醒（v0.19.0）**
 
-- **任务运行中再发消息默认排队，`btw` 才走 Side question**：如果对应聊天（或话题）已有任务在运行/排队，直接再发普通文字会作为**后续任务进入任务队列**（排在当前任务后，继续沿用同一会话上下文，不再打断主任务）；只有显式发送 `/btw <问题>` 或 `btw <问题>`（支持 `btw:` / `btw：`）时才作为 **Side question**：主任务继续运行，桥另起一个只读的独立 Agent 进程（Claude `--permission-mode plan` / Codex `-s read-only`），带上主任务原始请求、最近进度与日志路径去回答你的问题，结果更新在单独的 Side question 卡片里。v0.26.11 起询问进度/状态的消息（如「进度怎么样」「跑完了么」）也会自动走 Side question 并把当前进度返回飞书。命令（`/stop`、`/log` 等）和切换 Agent / 工作区仍按原逻辑生效；引用任务卡片续聊也不变。
+- **同工作区/同会话运行中发消息走 Side question，不同工作区/会话走正常队列**：如果当前工作区+会话已有任务在运行，直接再发普通文字（含询问进度/状态，如「进度怎么样」「跑完了么」）会作为 **Side question**：主任务继续运行，桥另起一个只读的独立 Agent 进程（Claude `--permission-mode plan` / Codex `-s read-only`），带上主任务原始请求、最近进度与日志路径去回答你的问题，结果更新在单独的 Side question 卡片里；也可显式发送 `/btw <问题>` 或 `btw <问题>`（支持 `btw:` / `btw：`）强制只读提问。不同工作区或不同会话的消息仍按正常任务队列/并发调度执行。命令（`/stop`、`/log` 等）和切换 Agent / 工作区仍按原逻辑生效；引用任务卡片续聊也不变。
 - **长任务完成/失败补发顶层提醒**：飞书原地更新卡片（`patch`）不会触发新消息提醒，所以任务运行达到 `feishuBridge.notifyFinishMinSeconds`（默认 `10` 秒，设为 `0` 表示每个结束任务都提醒）后，在匹配该工作区的通知群再发一条顶层完成/失败提醒卡片（含摘要，同样改写手机链接）；短任务只更新原卡片，避免每个任务双消息。
 
 **群通知默认开启 + 引用续聊卡片直达对应聊天（v0.18.0）**

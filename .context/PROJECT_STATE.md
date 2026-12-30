@@ -1,6 +1,6 @@
 # PROJECT_STATE.md — feishu-vscode-bridge
 
-**Last updated:** 2026-12-29
+**Last updated:** 2026-12-30
 **Owner:** allen
 **Current phase:** Active
 **Current focus:** 上下文超限自动切新会话继续处理（v0.26.18）
@@ -523,3 +523,11 @@ This is the **project-local** handoff state. Global shared rules, cross-project 
 ### 2026-12-29 · claude
 - Did: 修复任务完成无消息提醒（v0.26.20）：移除 sendCompletionAlert 仅在通知群未收到任务卡时才提醒的限制，改为达到 notifyFinishMinSeconds 阈值的完成/失败任务都向工作区通知目标发送新的顶层提醒；更新测试与 README，npm test 112/112、typecheck、build 通过；dist/daemon.js 已热拷，等任务空闲后 daemon 热重启到 0.26.20。
 - Next: 1) 空闲后确认 daemon 热重启到 0.26.20；2) 下一任务完成时确认飞书收到新的顶层完成提醒消息；3) 工作区 v0.26.20 改动待提交确认卡片点选。
+
+### 2026-12-29 · claude
+- Did: 按用户点选提交确认卡片：提交 2b4c81c（v0.26.20 恢复任务完成顶层消息提醒）并推送到 origin/main；工作区干净。
+- Next: 1) 确认 daemon 已热重启到 0.26.20（并验证下一任务完成收到顶层提醒消息）；2) 在飞书开放平台开通 im:message.urgent 权限并发布后验证电话/短信/应用内加急；3) 验证提交确认卡片不过期与强提醒单聊兜底。
+
+### 2026-12-30 · claude
+- Did: 按用户纠正实现 v0.26.21：Bridge 新增 runningTaskInSameSession（同工作区+同 Agent+同 scope 或共享 session）并在 handleText 入队前命中则走 handleSideQuestion；不同工作区/会话保持原队列/并发；更新 /help、/btw 提示与 README，更新与新增测试；npm test 113/113、typecheck、build 通过；dist/daemon.js 已热拷，daemon 已于 08:25:12 热重启到 0.26.21。注：任务 #207/#203 在 VS Code 关闭/重启时被标记中断，但代码与构建已完成。
+- Next: 1) 在 multi_agent_cooperation 群验证同会话运行中发消息直接 Side question、不同工作区/会话仍正常排队；2) 工作区 v0.26.21 改动待提交确认卡片点选；3) 继续跟进飞书加急权限开通后验证强提醒。

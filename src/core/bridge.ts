@@ -62,7 +62,7 @@ import { byteLength, chunkText, ensureDirSync, firstLine, formatClock, formatDur
 import { normalizeVoiceCommand, transcribeAudioBuffer } from './voice.ts';
 import type { QuotedDeliveryRequest, QuotedDeliveryResult } from './types.ts';
 
-export const BRIDGE_VERSION = '0.26.20';
+export const BRIDGE_VERSION = '0.26.21';
 
 const AGENT_CHOICES = ['claude', 'codex', 'antigravity', 'custom'];
 
@@ -3437,6 +3437,31 @@ export class Bridge {
   }
 
   /**
+   * A running task in the same workspace + session (same chat/scope, or another chat
+   * remembered to the same agent session). New messages in this lane are answered as
+   * read-only Side questions instead of queueing behind the task. Different
+   * workspaces/sessions keep the normal queue/concurrency behavior.
+   */
+  private runningTaskInSameSession(
+    scope: string,
+    workspacePath: string,
+    agent: string,
+  ): Task | undefined {
+    const running = this.tasks.tasks.filter((t) => t.status === 'running');
+    if (!running.length) return undefined;
+    const remembered = this.tasks.getSessionId(scope, workspacePath, agent);
+    const direct = running.filter((t) => {
+      if (path.resolve(t.workspace) !== path.resolve(workspacePath) || t.agent !== agent) return false;
+      if (t.scopeId === scope) return true;
+      const taskSessionIds = [t.sessionId, t.resumedSessionId, t.resumeSessionId].filter(
+        (id): id is string => typeof id === 'string' && !!id,
+      );
+      return Boolean(remembered && taskSessionIds.includes(remembered));
+    });
+    return direct.sort((a, b) => b.id - a.id)[0];
+  }
+
+  /**
    * Side question: answer the user's extra question while the chat's task keeps running.
    * Does not enqueue, interrupt or share the main task's session/process; the answer is
    * rendered into a separate card (acknowledged immediately, then patched when ready).
@@ -3626,7 +3651,7 @@ export class Bridge {
           msg,
           textCard(
             '💬 Side question 用法',
-            '写 `/btw <问题>` 或 `btw <问题>` 可以在任务继续运行时只读提问；询问进度/状态（如「进度怎么样」「跑完了么」）会自动走 Side question 并返回当前进度；其他普通消息会进入任务排队。',
+            '写 `/btw <问题>` 或 `btw <问题>` 可以在任务继续运行时只读提问；同一工作区/同一会话有任务运行时，普通消息和进度/状态询问都会自动走 Side question 并返回当前进度；不同工作区/会话仍按正常任务排队或并行。',
             'blue',
           ),
         );
@@ -3783,6 +3808,13 @@ export class Bridge {
     // auto-switched after a context overflow, follow the alias to its live successor
     // instead of resuming the blocked old transcript.
     this.refreshWorkspaceSessionAlias(scope, workspace.path, agent);
+    // Same workspace + same session with a task already running: treat the new
+    // message as a read-only Side question instead of queuing another task.
+    const runningSameSession = this.runningTaskInSameSession(scope, workspace.path, agent);
+    if (runningSameSession) {
+      await this.handleSideQuestion(msg, text, runningSameSession);
+      return;
+    }
     this.tasks.enqueue({
       prompt: text,
       workspacePath: workspace.path,

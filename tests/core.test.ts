@@ -3377,7 +3377,7 @@ test('bridge: group notifications default on (auto-subscribe) and /notify off/on
   await bridge.dispose();
 });
 
-test('bridge: a new message while the chat task is running queues by default', async () => {
+test('bridge: a new message in the same workspace/session while running becomes a Side question', async () => {
   const { bridge, mock } = await startBridge({ maxConcurrentTasks: 1 });
   await mock.injectMessage(incoming('LONG 后台任务'));
   await waitFor(() => bridge.tasks.latestTask()?.status === 'running', 5000, 'main task running');
@@ -3385,22 +3385,67 @@ test('bridge: a new message while the chat task is running queues by default', a
   assert.equal(bridge.tasks.tasks.length, 1);
 
   const before = mock.records.length;
-  await mock.injectMessage(incoming('接着做下一步'));
-  await waitFor(() => bridge.tasks.tasks.length === 2, 5000, 'follow-up task enqueued');
-  const follow = bridge.tasks.tasks[1];
-  assert.equal(follow.prompt, '接着做下一步');
-  assert.equal(follow.status, 'queued');
-  assert.equal(follow.workspace, main.workspace);
-  assert.equal(follow.scopeId, main.scopeId);
+  await mock.injectMessage(incoming('low_speed-foot 是啥？'));
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some(
+          (r) =>
+            r.kind === 'patch' &&
+            cardText(r.card).includes('Side question 回答') &&
+            cardText(r.card).includes('low_speed-foot 是啥？'),
+        ),
+    8000,
+    'same-session message answered as side question',
+  );
+  assert.ok(
+    mock.records
+      .slice(before)
+      .some((r) => r.kind === 'reply' && cardText(r.card).includes(`Side question · 任务 #${main.id} 继续运行`)),
+    'side question ack reply',
+  );
+  assert.equal(bridge.tasks.tasks.length, 1, 'same-session message must not queue a new task');
+  assert.equal(bridge.tasks.counts().queued, 0, 'same-session message must not queue behind the running task');
   assert.equal(bridge.tasks.getTask(main.id)?.status, 'running', 'main task keeps running');
-  assert.equal(bridge.tasks.counts().queued, 1, 'ordinary message queues behind the running task');
+
+  bridge.stopTask(main.id);
+  await waitFor(() => bridge.tasks.getTask(main.id)?.status === 'stopped', 5000, 'main task stopped');
+  await bridge.dispose();
+});
+
+test('bridge: a new message from another session/workspace keeps normal queue behavior', async () => {
+  const wsBeta = tempDir('fb-other-ws-');
+  const { bridge, mock } = await startBridge(
+    { maxConcurrentTasks: 1 },
+    { extraWorkspaces: [{ name: 'beta', path: wsBeta }] },
+  );
+  await mock.injectMessage(incoming('LONG 后台任务'));
+  await waitFor(() => bridge.tasks.latestTask()?.status === 'running', 5000, 'main task running');
+  const main = bridge.tasks.latestTask()!;
+  const otherChat = { chatId: 'oc_other_chat', chatType: 'p2p' };
+  await mock.injectMessage(incoming('/ws beta', otherChat));
+  await waitFor(() => cardText(mock.lastRecord()!.card).includes('已切换工作区'), 3000, 'ws beta');
+  const before = mock.records.length;
+  await mock.injectMessage(incoming('另一个会话的新任务', otherChat));
+  await waitFor(() => bridge.tasks.tasks.length === 2, 5000, 'other-session task enqueued');
+  const follow = bridge.tasks.tasks[1];
+  assert.equal(follow.prompt, '另一个会话的新任务');
+  assert.equal(follow.workspace, wsBeta);
+  assert.ok(['queued', 'running'].includes(follow.status), 'different workspace/session task goes through normal queue');
   assert.ok(
     !mock.records
       .slice(before)
       .some((r) => cardText(r.card).includes('Side question')),
-    'ordinary running-task message must not become a side question',
+    'different workspace/session must not become a side question',
   );
-
+  bridge.stopTask(main.id);
+  bridge.stopTask(follow.id);
+  await waitFor(
+    () => bridge.tasks.getTask(main.id)?.status === 'stopped' && bridge.tasks.getTask(follow.id)?.status === 'stopped',
+    5000,
+    'tasks stopped',
+  );
   await bridge.dispose();
 });
 

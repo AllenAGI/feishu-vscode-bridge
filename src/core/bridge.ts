@@ -62,7 +62,7 @@ import { byteLength, chunkText, ensureDirSync, firstLine, formatClock, formatDur
 import { normalizeVoiceCommand, transcribeAudioBuffer } from './voice.ts';
 import type { QuotedDeliveryRequest, QuotedDeliveryResult } from './types.ts';
 
-export const BRIDGE_VERSION = '0.26.19';
+export const BRIDGE_VERSION = '0.26.20';
 
 const AGENT_CHOICES = ['claude', 'codex', 'antigravity', 'custom'];
 
@@ -1279,17 +1279,11 @@ export class Bridge {
     const endedAt = task.endedAt ?? Date.now();
     const duration = Math.max(0, endedAt - startedAt);
     if (minSeconds > 0 && duration < minSeconds * 1000) return;
-    // The task progress card is already mirrored to every group target; sending a
-    // completion message with the same result would duplicate the card. Only send a
-    // top-level alert to chats that did NOT receive the card (e.g. card delivery failed
-    // or a new group was bound after the task started). For old tasks persisted before
-    // cardChatIds existed, skip the alert because the card is in the bound chat already.
-    const hasCard = Boolean(task.cardMessageIds?.length || task.cardMessageId);
-    const cardChats = new Set(task.cardChatIds ?? []);
-    if (hasCard && cardChats.size === 0) return;
-    const targets = this.notificationTargets(task.workspace, undefined, task.workspaceKey).filter(
-      (t) => t.receiveIdType === 'chat_id' && !cardChats.has(t.receiveId),
-    );
+    // Card patches are silent in Feishu, so always send a fresh top-level completion
+    // message to the workspace's notification targets (even when the task card is in
+    // the same chat) to trigger a real message notification. The card still keeps the
+    // full result; this alert makes completion visible/audible in Feishu.
+    const targets = this.notificationTargets(task.workspace, undefined, task.workspaceKey);
     if (!targets.length) return;
     this.completionAlertSent.add(task.id);
     const meta = statusMeta(task.status);

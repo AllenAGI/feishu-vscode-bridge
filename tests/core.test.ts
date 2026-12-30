@@ -3491,7 +3491,7 @@ test('bridge: progress question while a task is running becomes Side chat and re
   await bridge.dispose();
 });
 
-test('bridge: task completion patches the card only and never sends a duplicate top-level alert', async () => {
+test('bridge: task completion patches the card and sends a fresh top-level alert', async () => {
   const wsBeta = tempDir('fb-finish-');
   const { bridge, mock, settings } = await startBridge(
     { allowGroupChats: true, notifyFinishMinSeconds: 0 },
@@ -3512,17 +3512,18 @@ test('bridge: task completion patches the card only and never sends a duplicate 
     5000,
     'task card patched to final result',
   );
-  await new Promise((r) => setTimeout(r, 250));
-  assert.ok(
-    !mock.records
-      .slice(before)
-      .some(
-        (r) =>
-          r.kind === 'send' &&
-          r.target?.receiveId === 'oc_finish_alert' &&
-          cardText(r.card).includes(`任务 #${t1.id} 任务完成`),
-      ),
-    'completion must not send a duplicate top-level alert when the card is already in the chat',
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some(
+          (r) =>
+            r.kind === 'send' &&
+            r.target?.receiveId === 'oc_finish_alert' &&
+            cardText(r.card).includes(`任务 #${t1.id} 任务完成`),
+        ),
+    5000,
+    'completion alert sent as a new top-level message',
   );
   const task1 = bridge.tasks.getTask(t1.id)!;
   assert.ok(task1.cardChatIds?.includes('oc_finish_alert'), 'card target chat recorded');

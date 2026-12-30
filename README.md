@@ -31,6 +31,12 @@
   - 飞书桥：`agentParsers.ts` 识别 `blocked_by_hook` 的上下文超限消息（兼容旧格式）为 `context_overflow`；`TaskManager` 收到后不把阻断文案当最终结果，而是在原任务卡里自动启动全新 Claude 会话（不续接旧会话），把用户原始请求、旧会话 token 数/ID 和旧 transcript 路径写进续接 prompt（可被 session alias 识别），新会话完成后在原卡片回传，并在结果开头明确标注「♻️ 旧会话上下文超限（约 N tokens），已自动切换到新会话继续处理」。会话映射更新到新会话，后续引用/续聊自动走新会话；新会话仍被拦截则明确报错而不是展示 hook 文案。
 - 验证：新增 brain defer-switch 测试与飞书桥 parser/TaskManager 自动重试测试；brain `unittest` 103/103、bridge `npm test` 109/109、typecheck、build 通过；版本 0.26.18。
 
+**恢复任务完成顶层消息提醒（v0.26.20）**
+
+- 问题：此前为了避免与原任务卡片重复，`sendCompletionAlert` 只在通知群**没有收到任务卡片**时才补发顶层提醒；正常任务的卡片就在原群，导致任务完成只剩卡片原地状态变化（飞书 patch 不触发新消息通知），用户收不到完成提醒。
+- 修复：恢复为任务运行达到 `feishuBridge.notifyFinishMinSeconds`（默认 10 秒）后，在完成/失败时向匹配该工作区的通知目标发送一条新的顶层完成/失败提醒（含会话、任务概述、耗时与结果摘要），与任务卡片状态更新并存；短于阈值仍只更新卡片。
+- 验证：更新完成提醒测试断言「卡片 patch + 新顶层提醒均存在」，短任务阈值测试保留；`npm test` 112/112、typecheck、build 通过；版本 0.26.20。
+
 **需要选择的选择卡片强提醒（v0.26.19）**
 
 - 背景：选择卡片（`ask` / `AskUserQuestion` / 提交确认等）如果只在群里普通发送，容易被消息流淹没或漏掉。
@@ -460,7 +466,7 @@ feishu-bridge --profile studio setup   # 独立的第二个机器人（独立配
 | `keepSessionHistory` | `true` | 按「飞书会话 + 工作区 + Agent」记住 Claude/Codex 会话 id，后续任务自动 `--resume` 续接上下文 |
 | `transcribeVoice` | `true` | 飞书语音消息本地 faster-whisper 转写后当文字处理 |
 | `askUrgentMode` | `phone` | 选择卡片发飞书加急强提醒：`phone`（回退短信/应用内）/ `sms`（回退应用内）/ `app`（仅应用内）/ `off`；群内失败时补发用户单聊卡片并加急 |
-| `notifyFinishMinSeconds` | `10` | 仅当某个通知群**没有收到**任务卡片时，运行超过该秒数的任务在完成/失败时补发顶层完成提醒（任务卡片已到达的群不再重复发同内容消息；`0` = 全部结束任务都检查） |
+| `notifyFinishMinSeconds` | `10` | 任务运行达到该秒数后，完成/失败时向匹配该工作区的通知目标发送新的顶层完成提醒（卡片原地更新在飞书不触发新消息提醒；`0` = 每个结束的任务都发） |
 | `deliverQuotedToVsCodeChat` | `true` | 引用完成通知卡时投递：VS Code Claude 卡写入该会话活跃 Claude 聊天进程 stdin 显示在原聊天界面（不开终端）；终端 Claude 卡 idle 的 VS Code 集成终端直接 `sendText`，其它情况经本地跨会话消息通道投递到原终端会话（需 `~/.claude/settings.json` 的 `crossSessionInbound: "accept"`）；终端 Codex 卡用 `codex queue` 投递到原终端会话；找不到原会话/失败自动回退后台任务 |
 | `terminalWorkspace` | `""` | `terminal-cli` 虚拟工作区目录（留空 = 最近终端 Hook 的 cwd → 主目录） |
 | `useDaemon` | `true` | 使用独立执行核心（daemon/sidecar）托管核心逻辑，支持热更新；不可用时自动回退内嵌模式。切换需重载窗口 |

@@ -281,3 +281,10 @@ Entry format:
 **Context:** 用户反馈需要选择的消息没有强提醒，否则在飞书收不到。
 **Decision:** 所有选择卡片（ask / AskUserQuestion / 提交确认）发送后自动对卡片消息发起飞书加急：默认 feishuBridge.askUrgentMode=phone，按 phone→sms→app 逐级回退；群内加急全部失败时补发同样的选择卡片到每个 allowedOpenIds 用户单聊并再次尝试加急；askUrgentMode 可设 off/sms/app。
 **Trade-offs accepted:** 电话/短信加急消耗企业额度且默认会来电；当前飞书应用尚未开通 im:message.urgent 相关权限，实测 99991672，需在开放平台开通并发布后加急才生效；在开通前所有选择卡片会走单聊补发兜底（普通消息通知）。
+
+## DR-039 — 任务完成恢复顶层新消息提醒（v0.26.20） (2026-12-29)
+
+**Status:** Accepted
+**Context:** 用户反馈任务完成只有状态变化，没有任何消息提醒；根因是 v0.26.3 为避免重复只在通知群未收到卡片时补发顶层提醒，而飞书 patch 卡片不触发新消息通知。
+**Decision:** sendCompletionAlert 不再因为任务卡片已在同群而静默：任务运行达到 notifyFinishMinSeconds（默认 10s，0=全部）后，完成/失败时向匹配工作区的通知目标发送新的顶层提醒卡片（会话/概述/耗时/结果摘要），保留任务卡原地状态更新。
+**Trade-offs accepted:** 长任务完成后同群会先更新原任务卡再发一条顶层提醒消息（多一条消息）；短任务仍只更新卡片；如需全部任务都提醒可把 feishuBridge.notifyFinishMinSeconds 设为 0。

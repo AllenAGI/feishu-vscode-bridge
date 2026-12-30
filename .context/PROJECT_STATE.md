@@ -515,3 +515,11 @@ This is the **project-local** handoff state. Global shared rules, cross-project 
 ### 2026-12-29 · claude
 - Did: 实现选择卡片强提醒（v0.26.19）：新增 askUrgentMode 设置与 OpenApiTransport.urgentMessage（urgentApp/urgentSms/urgentPhone），Bridge 在所有选择卡片发送后按 phone→sms→app 加急；群内加急失败时补发卡片到 allowedOpenIds 单聊并重试加急；更新 README/package.json 0.26.19（兼容另一会话的 0.26.18）；新增 3 类测试，npm test 112/112、typecheck、build 通过；dist/daemon.js 已热拷，等空闲重启。实测飞书应用缺 im:message.urgent(:sms/:phone) 权限（99991672），已用 Windows Chrome 打开授权页待用户开通发布；发了 2 条单聊权限测试消息。
 - Next: 1) 用户在开放平台开通 im:message.urgent / app_send / sms / sms_send / phone / phone_send 并发布应用版本后重试加急；2) 空闲后确认 daemon 热重启到 0.26.19；3) 下次选择卡片验证强提醒/单聊兜底，并确认工作区 v0.26.19 改动是否提交。
+
+### 2026-12-29 · claude
+- Did: 按用户点选提交确认卡片：提交 abb81ba（v0.26.19 选择卡片飞书加急强提醒）并推送到 origin/main；工作区干净。
+- Next: 1) 等待空闲后确认 daemon 热重启到 0.26.19 并按需验证强提醒/单聊兜底；2) 用户在飞书开放平台开通 im:message.urgent 权限并发布应用后验证电话/短信/应用内加急；3) 下次提交确认卡片应直接显示不过期且无旧截止文案。
+
+### 2026-12-29 · claude
+- Did: 修复任务完成无消息提醒（v0.26.20）：移除 sendCompletionAlert 仅在通知群未收到任务卡时才提醒的限制，改为达到 notifyFinishMinSeconds 阈值的完成/失败任务都向工作区通知目标发送新的顶层提醒；更新测试与 README，npm test 112/112、typecheck、build 通过；dist/daemon.js 已热拷，等任务空闲后 daemon 热重启到 0.26.20。
+- Next: 1) 空闲后确认 daemon 热重启到 0.26.20；2) 下一任务完成时确认飞书收到新的顶层完成提醒消息；3) 工作区 v0.26.20 改动待提交确认卡片点选。

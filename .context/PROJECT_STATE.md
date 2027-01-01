@@ -1,6 +1,6 @@
 # PROJECT_STATE.md — feishu-vscode-bridge
 
-**Last updated:** 2026-12-30
+**Last updated:** 2027-01-01
 **Owner:** allen
 **Current phase:** Active
 **Current focus:** 上下文超限自动切新会话继续处理（v0.26.18）
@@ -531,3 +531,15 @@ This is the **project-local** handoff state. Global shared rules, cross-project 
 ### 2026-12-30 · claude
 - Did: 按用户纠正实现 v0.26.21：Bridge 新增 runningTaskInSameSession（同工作区+同 Agent+同 scope 或共享 session）并在 handleText 入队前命中则走 handleSideQuestion；不同工作区/会话保持原队列/并发；更新 /help、/btw 提示与 README，更新与新增测试；npm test 113/113、typecheck、build 通过；dist/daemon.js 已热拷，daemon 已于 08:25:12 热重启到 0.26.21。注：任务 #207/#203 在 VS Code 关闭/重启时被标记中断，但代码与构建已完成。
 - Next: 1) 在 multi_agent_cooperation 群验证同会话运行中发消息直接 Side question、不同工作区/会话仍正常排队；2) 工作区 v0.26.21 改动待提交确认卡片点选；3) 继续跟进飞书加急权限开通后验证强提醒。
+
+### 2026-12-30 · claude
+- Did: 按用户点选提交确认卡片：提交 05c3428（v0.26.21 同工作区同会话运行中消息改为 Side question）并推送到 origin/main；工作区干净；daemon 运行 0.26.21。
+- Next: 1) 在 multi_agent_cooperation 群验证同工作区同会话运行中发消息直接 Side question；2) 验证不同工作区/会话仍按队列/并发执行；3) 飞书开放平台开通 im:message.urgent 权限并发布后验证加急强提醒。
+
+### 2026-12-31 · claude
+- Did: 诊断并修复引用运行中任务卡片发普通消息未走 Side question（当前会话环境路径变为 /mnt/data/allen/workspace/feishu-vscode-bridge）：`handleText` quotedTask 分支只对 isProgressQuestion 走 Side question，普通消息走了 enqueueQuotedFollowup；已改为 quoted 任务运行中或同工作区+会话存在运行中任务时直接 handleSideQuestion，并补测试与 README/DR-041，版本 0.26.22。注意：本次环境除工作区外只读（/tmp、/home 写入 EROFS），无法执行 typecheck/build/test 与 daemon 热拷，改动尚未验证/生效。
+- Next: 1) 环境恢复后执行 npm run typecheck && npm run build && npm test 并热拷 dist/daemon.js、等空闲热重启到 0.26.22；2) 在 multi_agent_cooperation 验证引用运行中任务卡片发普通消息直接 Side question 且不新建任务/会话；3) 清理本次误建的 .probe-readonly；4) 工作区 v0.26.22 改动待提交确认。
+
+### 2027-01-01 · claude
+- Did: 修复 Side question 在父会话上下文超阈值时没回复结果（v0.26.23）：parseAgentLine 标记 init；runSideQuestion 识别 context_overflow 后去掉 --resume/--fork-session 用新只读 plan 会话重试，skip init 文案当答案；实测 blocked 复现与 fresh 命令正常；一并验证另一会话未提交的 v0.26.22 引用运行中任务卡片 Side question 改动；npm test 115/115、typecheck、build 通过；dist/daemon.js 已热拷，等 #239 空闲后 daemon 热重启到 0.26.23。
+- Next: 1) 等任务 #239 结束、daemon 热重启到 0.26.23 后在 multi_agent_cooperation 验证 Side question 自动改用新只读会话回复；2) 工作区含 v0.26.22（引用运行中任务卡走 Side question）与 v0.26.23（Side question 超阈值重试）未提交改动，待提交确认卡片点选；3) 清理另一会话留下的 .probe-readonly（如确认无用）。

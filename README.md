@@ -31,6 +31,19 @@
   - 飞书桥：`agentParsers.ts` 识别 `blocked_by_hook` 的上下文超限消息（兼容旧格式）为 `context_overflow`；`TaskManager` 收到后不把阻断文案当最终结果，而是在原任务卡里自动启动全新 Claude 会话（不续接旧会话），把用户原始请求、旧会话 token 数/ID 和旧 transcript 路径写进续接 prompt（可被 session alias 识别），新会话完成后在原卡片回传，并在结果开头明确标注「♻️ 旧会话上下文超限（约 N tokens），已自动切换到新会话继续处理」。会话映射更新到新会话，后续引用/续聊自动走新会话；新会话仍被拦截则明确报错而不是展示 hook 文案。
 - 验证：新增 brain defer-switch 测试与飞书桥 parser/TaskManager 自动重试测试；brain `unittest` 103/103、bridge `npm test` 109/109、typecheck、build 通过；版本 0.26.18。
 
+**主任务上下文超阈值时 Side question 自动改用新只读会话（v0.26.23）**
+
+- 问题：主任务会话上下文超过阈值（如 620k > 600k tokens）后，Side question 用 `--resume 主会话 --fork-session` 启动会被 UserPromptSubmit Hook 以 `blocked_by_hook` 拦截；`runSideQuestion` 未识别 `context_overflow`，把 init 文案「会话已启动（model）」当成回答，导致卡片只显示/停留在启动文案、拿不到真正结果。
+- 修复：`parseAgentLine` 给 init 事件加 `init` 标记（Claude/Codex/Antigravity）；`TaskManager.runSideQuestion` 识别 `context_overflow` 并自动去掉 `--resume/--fork-session` 用全新只读 plan 会话重试（prompt 已带主任务请求/进度/最近步骤/日志路径，可只读查日志），不再把「会话已启动」当答案；仅当确实没有输出时才给明确提示。
+- 验证：新增 parser init 标记断言与「Side question 旧会话超阈值 → 新只读会话重试」测试；实测原命令复现 blocked_by_hook，去掉 resume 后返回正常；`npm test` 115/115、typecheck、build 通过；版本 0.26.23。
+
+**引用运行中任务卡片发普通消息也走 Side question（v0.26.22）**
+
+- 问题：引用运行中任务卡片发普通消息时，`handleText` 的 `quotedTask` 分支此前只对「进度/状态问句」走 Side question，其余消息仍走 `enqueueQuotedFollowup` 入队成新任务（被用户感知为新建任务/会话）。
+- 修复：引用任务分支在对 quoted 任务做工作区校验与控制命令处理后，命中「quoted 任务运行中」或「quoted 任务所在/当前工作区+会话有运行中任务」时直接走 `handleSideQuestion`（只读 Side question），不再排队/新建后续任务；不同工作区/不同会话仍走原 quoted follow-up 逻辑。同步更新 `/btw` 无运行中任务提示。
+- 新增测试：引用运行中任务卡片发普通消息 → Side question 回复、不新增任务、不排队。
+- 备注：本次改动写入源码/测试/版本 0.26.22；当前会话运行环境除工作区外为只读（`/tmp`、`/home` 写入 EROFS），尚未执行 typecheck/build/test 与 daemon 热拷，待环境恢复后补跑验证。
+
 **同工作区/同会话运行中消息改为 Side question（v0.26.21）**
 
 - 按用户要求调整：同一工作区、同一会话（同一群/话题，或共享同一 Agent 会话）已有任务运行时，之后发的普通消息（含询问进度/状态）都作为只读 **Side question** 处理，立即在单独卡片回答，不再排在队列里等主任务结束；不同工作区或不同会话仍保持现有任务队列/并发调度逻辑。

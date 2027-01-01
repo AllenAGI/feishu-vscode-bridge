@@ -1109,24 +1109,27 @@ export class TaskManager extends EventEmitter {
         '请直接、简洁地回答用户的 Side question；必要时可以只读查看工作区文件和任务日志。',
       );
       const prompt = promptLines.join('\n');
-      let command: string;
-      let args: string[];
-      if (parent.agent === 'claude') {
-        command = 'claude';
-        const forkArgs = parent.sessionId ? ['--resume', parent.sessionId, '--fork-session'] : [];
-        args = ['-p', ...forkArgs, '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--', prompt];
-      } else if (parent.agent === 'codex') {
-        command = 'codex';
-        args = ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only', '-c', 'approval_policy=never', '--', prompt];
-      } else if (parent.agent === 'antigravity') {
-        command = 'agy';
-        args = ['--output-format', 'stream-json', '--mode', 'plan', `-p=${prompt}`];
-      } else {
+      const buildCommand = (useResume: boolean): { command: string; args: string[] } => {
+        if (parent.agent === 'claude') {
+          const forkArgs = useResume && parent.sessionId ? ['--resume', parent.sessionId, '--fork-session'] : [];
+          return {
+            command: 'claude',
+            args: ['-p', ...forkArgs, '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--', prompt],
+          };
+        }
+        if (parent.agent === 'codex') {
+          return {
+            command: 'codex',
+            args: ['exec', '--json', '--skip-git-repo-check', '-s', 'read-only', '-c', 'approval_policy=never', '--', prompt],
+          };
+        }
+        if (parent.agent === 'antigravity') {
+          return { command: 'agy', args: ['--output-format', 'stream-json', '--mode', 'plan', `-p=${prompt}`] };
+        }
         const template =
           Array.isArray(settings.customArgs) && settings.customArgs.length ? settings.customArgs : ['-p', '{prompt}'];
-        command = settings.customCommand || 'claude';
         const hadPrompt = template.some((a) => a.includes('{prompt}'));
-        args = template.map((a) =>
+        const args = template.map((a) =>
           a
             .replaceAll('{prompt}', prompt)
             .replaceAll('{workspace}', parent.workspace)
@@ -1134,9 +1137,8 @@ export class TaskManager extends EventEmitter {
             .replaceAll('{sessionId}', ''),
         );
         if (!hadPrompt) args.push(prompt);
-      }
-      this.appendLog(parent, '\n----- Side question（主任务继续运行）-----');
-      this.appendLog(parent, `问题：${truncate(question.trim(), 1000)}`);
+        return { command: settings.customCommand || 'claude', args };
+      };
       const extraEnv: Record<string, string> = {
         ...(this.opts.extraEnv ? this.opts.extraEnv() : {}),
         NO_COLOR: '1',
@@ -1146,102 +1148,133 @@ export class TaskManager extends EventEmitter {
         FEISHU_BRIDGE_SIDE_QUESTION: '1',
         AGENT_BRAIN_DEFER_SWITCH: '1',
       };
-      let child: ChildProcess;
-      try {
-        child = spawn(command, args, {
-          cwd: parent.workspace,
-          env: { ...process.env, ...extraEnv },
-          stdio: ['ignore', 'pipe', 'pipe'],
-          detached: process.platform !== 'win32',
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.appendLog(parent, `Side question 启动失败：${message}`);
-        resolve({ ok: false, text: '', error: `无法启动 Side question：${message}` });
-        return;
-      }
-      this.sideChildren.add(child);
-      let stdoutTail = '';
-      let stderrTail = '';
-      let finalText = '';
-      let finalIsError = false;
-      let errorText = '';
-      let lastText = '';
-      let finished = false;
-      let timer: NodeJS.Timeout | undefined;
-      const finish = (code: number | null, signal?: NodeJS.Signals | null, spawnError?: string) => {
-        if (finished) return;
-        finished = true;
-        if (timer) clearTimeout(timer);
-        this.sideChildren.delete(child);
-        const tailOut = stdoutTail.trim();
-        const tailErr = stderrTail.trim();
-        if (spawnError) {
-          const message = `无法启动 Side question：${spawnError}`;
-          this.appendLog(parent, message);
-          resolve({ ok: false, text: '', error: message });
-          return;
-        }
-        if (finalIsError || errorText) {
-          const error = truncate(
-            (errorText || finalText || tailErr || tailOut || `Side question 执行失败（退出码 ${code}）`).trim(),
-            4000,
-          );
-          this.appendLog(parent, `Side question 失败：${error}`);
-          resolve({ ok: false, text: finalText, error });
-          return;
-        }
-        if (code === 0) {
-          const text = (finalText || (parent.agent === 'custom' ? tailOut || lastText : lastText)).trim() || '(Side question 没有输出)';
-          this.appendLog(parent, `Side question 回答：\n${text}`);
-          resolve({ ok: true, text });
-          return;
-        }
-        const error = truncate(
-          (tailErr || tailOut || `Side question 进程退出码 ${code}${signal ? `，信号 ${signal}` : ''}`).trim(),
-          4000,
-        );
-        this.appendLog(parent, `Side question 失败：${error}`);
-        resolve({ ok: false, text: finalText, error });
-      };
-      if (child.stdout) {
-        const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-        rl.on('line', (line) => {
-          stdoutTail = tail(`${stdoutTail}\n${line}`, 8000);
-          const parsed = parseAgentLine(parent.agent, line);
-          if (parsed.kind === 'result') {
-            if (typeof parsed.text === 'string') {
-              finalText = parsed.text;
-              if (parsed.isError) {
-                finalIsError = true;
-                errorText = parsed.text;
-              }
-            }
-          } else if (parsed.kind === 'error' && parsed.text) {
-            errorText = parsed.text;
-          } else if ((parsed.kind === 'progress' || parsed.kind === 'text') && parsed.text) {
-            if (parsed.finalText) lastText = parsed.finalText;
-            else if (parsed.kind === 'text' || !lastText) lastText = parsed.text;
-            opts.onProgress?.(parsed.text);
+      type AttemptResult = { ok: boolean; text: string; error?: string; contextBlocked?: boolean };
+      const runAttempt = (useResume: boolean): Promise<AttemptResult> =>
+        new Promise((attemptResolve) => {
+          const { command, args } = buildCommand(useResume);
+          let child: ChildProcess;
+          try {
+            child = spawn(command, args, {
+              cwd: parent.workspace,
+              env: { ...process.env, ...extraEnv },
+              stdio: ['ignore', 'pipe', 'pipe'],
+              detached: process.platform !== 'win32',
+            });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            attemptResolve({ ok: false, text: '', error: `无法启动 Side question：${message}` });
+            return;
           }
+          this.sideChildren.add(child);
+          let stdoutTail = '';
+          let stderrTail = '';
+          let finalText = '';
+          let finalIsError = false;
+          let errorText = '';
+          let contextBlockedText = '';
+          let lastText = '';
+          let finished = false;
+          let timer: NodeJS.Timeout | undefined;
+          const finish = (code: number | null, signal?: NodeJS.Signals | null, spawnError?: string) => {
+            if (finished) return;
+            finished = true;
+            if (timer) clearTimeout(timer);
+            this.sideChildren.delete(child);
+            const tailOut = stdoutTail.trim();
+            const tailErr = stderrTail.trim();
+            if (spawnError) {
+              attemptResolve({ ok: false, text: '', error: `无法启动 Side question：${spawnError}` });
+              return;
+            }
+            if (contextBlockedText) {
+              attemptResolve({ ok: false, text: '', error: contextBlockedText, contextBlocked: true });
+              return;
+            }
+            if (finalIsError || errorText) {
+              const error = truncate(
+                (errorText || finalText || tailErr || tailOut || `Side question 执行失败（退出码 ${code}）`).trim(),
+                4000,
+              );
+              attemptResolve({ ok: false, text: finalText, error });
+              return;
+            }
+            if (code === 0) {
+              const text =
+                (finalText || (parent.agent === 'custom' ? tailOut || lastText : lastText)).trim() ||
+                '(Side question 没有输出)';
+              attemptResolve({ ok: true, text });
+              return;
+            }
+            const error = truncate(
+              (tailErr || tailOut || `Side question 进程退出码 ${code}${signal ? `，信号 ${signal}` : ''}`).trim(),
+              4000,
+            );
+            attemptResolve({ ok: false, text: finalText, error });
+          };
+          if (child.stdout) {
+            const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+            rl.on('line', (line) => {
+              stdoutTail = tail(`${stdoutTail}\n${line}`, 8000);
+              const parsed = parseAgentLine(parent.agent, line);
+              if (parsed.kind === 'context_overflow') {
+                contextBlockedText = parsed.text || '主任务会话上下文已超过阈值，被 Hook 拦截';
+              } else if (parsed.kind === 'result') {
+                if (typeof parsed.text === 'string') {
+                  finalText = parsed.text;
+                  if (parsed.isError) {
+                    finalIsError = true;
+                    errorText = parsed.text;
+                  }
+                }
+              } else if (parsed.kind === 'error' && parsed.text) {
+                errorText = parsed.text;
+              } else if ((parsed.kind === 'progress' || parsed.kind === 'text') && parsed.text) {
+                if (parsed.init) {
+                  // init banner is not an answer; keep waiting for real assistant text/result
+                } else if (parsed.finalText) {
+                  lastText = parsed.finalText;
+                } else if (parsed.kind === 'text' || !lastText) {
+                  lastText = parsed.text;
+                }
+                opts.onProgress?.(parsed.text);
+              }
+            });
+          }
+          if (child.stderr) {
+            const rl = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
+            rl.on('line', (line) => {
+              stderrTail = tail(`${stderrTail}\n${line}`, 8000);
+            });
+          }
+          child.on('error', (error) => finish(null, null, error.message));
+          child.on('close', (code, signal) => finish(code, signal));
+          const timeoutMs = Math.max(60_000, Math.min(300_000, (Number(settings.taskTimeoutMinutes) || 1) * 60_000));
+          timer = setTimeout(() => {
+            if (finished) return;
+            errorText = `Side question 超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`;
+            killProcessTree(child, child.pid, false);
+            finish(null, null);
+          }, timeoutMs);
+          timer.unref?.();
         });
-      }
-      if (child.stderr) {
-        const rl = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
-        rl.on('line', (line) => {
-          stderrTail = tail(`${stderrTail}\n${line}`, 8000);
-        });
-      }
-      child.on('error', (error) => finish(null, null, error.message));
-      child.on('close', (code, signal) => finish(code, signal));
-      const timeoutMs = Math.max(60_000, Math.min(300_000, (Number(settings.taskTimeoutMinutes) || 1) * 60_000));
-      timer = setTimeout(() => {
-        if (finished) return;
-        errorText = `Side question 超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`;
-        killProcessTree(child, child.pid, false);
-        finish(null, null);
-      }, timeoutMs);
-      timer.unref?.();
+      void (async () => {
+        this.appendLog(parent, '\n----- Side question（主任务继续运行）-----');
+        this.appendLog(parent, `问题：${truncate(question.trim(), 1000)}`);
+        const canResume = parent.agent === 'claude' && Boolean(parent.sessionId);
+        let result = await runAttempt(canResume);
+        if (!result.ok && result.contextBlocked && canResume) {
+          this.appendLog(parent, 'Side question 旧会话上下文已超过阈值被 Hook 拦截，改用只读新会话重试…');
+          result = await runAttempt(false);
+        }
+        if (result.ok) {
+          this.appendLog(parent, `Side question 回答：\n${result.text}`);
+          resolve({ ok: true, text: result.text });
+          return;
+        }
+        const error = truncate(result.error || result.text || 'Side question 执行失败', 4000);
+        this.appendLog(parent, `Side question 失败：${error}`);
+        resolve({ ok: false, text: result.text, error });
+      })();
     });
   }
 

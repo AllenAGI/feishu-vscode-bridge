@@ -62,7 +62,7 @@ import { byteLength, chunkText, ensureDirSync, firstLine, formatClock, formatDur
 import { normalizeVoiceCommand, transcribeAudioBuffer } from './voice.ts';
 import type { QuotedDeliveryRequest, QuotedDeliveryResult } from './types.ts';
 
-export const BRIDGE_VERSION = '0.26.21';
+export const BRIDGE_VERSION = '0.26.23';
 
 const AGENT_CHOICES = ['claude', 'codex', 'antigravity', 'custom'];
 
@@ -3668,8 +3668,8 @@ export class Bridge {
           textCard(
             '💬 没有运行中的任务',
             quotedTask
-              ? `任务 #${quotedTask.id} 当前状态是 **${quotedTask.status}**，不是运行中；如需继续该会话请引用任务卡片直接发消息（会进入任务排队）。`
-              : '当前聊天没有运行中的任务；直接发消息即可派发任务，任务运行中才可用 `/btw <问题>` 做只读 Side question。',
+              ? `任务 #${quotedTask.id} 当前状态是 **${quotedTask.status}**，该工作区/会话当前没有运行中的任务；引用它直接发消息会作为新的后续任务执行。`
+              : '当前聊天没有运行中的任务；直接发消息即可派发任务，任务运行中发消息会自动按 Side question 只读回答。',
             'orange',
           ),
         );
@@ -3697,8 +3697,19 @@ export class Bridge {
         await this.handleCommand(msg, natural, quotedTask);
         return;
       }
-      if (quotedTask.status === 'running' && this.isProgressQuestion(text)) {
-        await this.handleSideQuestion(msg, text, quotedTask);
+      // Quoting a task card while a task is running in the same workspace/session
+      // must also become a read-only Side question (not a queued follow-up task).
+      const quotedFresh = this.tasks.getTask(quotedTask.id) ?? quotedTask;
+      const runningForQuote =
+        quotedFresh.status === 'running'
+          ? quotedFresh
+          : (this.runningTaskInSameSession(
+              quotedFresh.scopeId || quotedFresh.chatId || scope,
+              quotedFresh.workspace,
+              quotedFresh.agent,
+            ) ?? this.runningTaskInSameSession(scope, quotedFresh.workspace, quotedFresh.agent));
+      if (runningForQuote) {
+        await this.handleSideQuestion(msg, text, runningForQuote);
         return;
       }
       const followup = this.enqueueQuotedFollowup(quotedTask, text, msg);

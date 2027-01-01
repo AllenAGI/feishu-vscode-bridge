@@ -139,6 +139,7 @@ function collectCards(records: any[]): any[] {
 test('parser: claude stream-json events', () => {
   assert.deepEqual(parseClaudeLine(JSON.stringify({ type: 'system', subtype: 'init', model: 'm1' })), {
     kind: 'progress',
+    init: true,
     text: '会话已启动（m1）',
   });
   const assistant = parseClaudeLine(
@@ -384,6 +385,75 @@ test('task manager: context-overflow hook block retries in a fresh session and r
   assert.ok(continuationPrompt.includes(transcriptPath), 'continuation prompt points at the old transcript');
   const sessionKey = `oc_chat|${done.workspace}|claude`;
   assert.equal(manager.sessions.get(sessionKey)?.sessionId, 'new-sess');
+  await manager.dispose();
+});
+
+test('task manager: side question retries in a fresh read-only session when the old session is over context threshold', async () => {
+  const dir = tempDir('fb-tm-side-overflow-');
+  const binDir = tempDir('fb-tm-side-overflow-bin-');
+  const callsFile = path.join(dir, 'calls.jsonl');
+  const script = path.join(dir, 'side-overflow-agent.mjs');
+  fs.writeFileSync(
+    script,
+    [
+      "import fs from 'node:fs';",
+      `const calls = ${JSON.stringify(callsFile)};`,
+      'const args = process.argv.slice(2);',
+      "fs.appendFileSync(calls, JSON.stringify({ args }) + '\\n');",
+      "const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');",
+      "if (args.includes('--resume')) {",
+      "  emit({ type: 'system', subtype: 'init', model: 'fake-model', session_id: 'old-sess' });",
+      "  emit({ type: 'system', subtype: 'informational', content: 'UserPromptSubmit operation blocked by hook:\\n本会话上下文约 620840 tokens，已超过阈值 600000；调用方将自动切换到新会话继续处理。', level: 'warning', prevent_continuation: true, prompt_submit_outcome: { kind: 'blocked_by_hook' }, session_id: 'old-sess' });",
+      "  emit({ type: 'result', subtype: 'success', is_error: false, result: 'UserPromptSubmit operation blocked by hook:\\n本会话上下文约 620840 tokens，已超过阈值 600000；调用方将自动切换到新会话继续处理。', prompt_ending: { kind: 'blocked_by_hook' }, session_id: 'old-sess' });",
+      '} else {',
+      "  emit({ type: 'system', subtype: 'init', model: 'fake-model', session_id: 'fresh-sess' });",
+      "  emit({ type: 'assistant', message: { content: [{ type: 'text', text: '目前仍在跑矩阵测试（新会话只读回答）' }] } });",
+      "  emit({ type: 'result', subtype: 'success', is_error: false, result: '目前仍在跑矩阵测试（新会话只读回答）', session_id: 'fresh-sess' });",
+      '}',
+    ].join('\n'),
+    'utf8',
+  );
+  const shim = path.join(binDir, 'claude');
+  fs.writeFileSync(shim, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} "$@"\n`, 'utf8');
+  fs.chmodSync(shim, 0o755);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${oldPath}`;
+  cleanups.push(() => {
+    process.env.PATH = oldPath;
+  });
+  const { manager } = createManager(dir, { agent: 'claude' });
+  const logFile = path.join(dir, 'parent.log');
+  fs.writeFileSync(logFile, '');
+  const parent = {
+    id: 7,
+    prompt: '跑一遍矩阵测试',
+    workspace: dir,
+    workspaceName: 'demo',
+    agent: 'claude',
+    sessionId: 'old-sess',
+    progress: '正在跑矩阵测试',
+    steps: ['等待矩阵测试完成'],
+    logFile,
+    status: 'running',
+    source: 'cli',
+    createdAt: Date.now(),
+  } as Task;
+  const res = await manager.runSideQuestion(parent, '还有任务在运行么');
+  assert.equal(res.ok, true, res.error);
+  assert.match(res.text, /目前仍在跑矩阵测试/);
+  assert.doesNotMatch(res.text, /UserPromptSubmit operation blocked|会话已启动/);
+  const calls = fs
+    .readFileSync(callsFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.equal(calls.length, 2, 'resume attempt blocked then fresh read-only retry');
+  assert.ok(calls[0].args.includes('--resume'), 'first attempt tried the parent session');
+  assert.ok(!calls[1].args.includes('--resume'), 'second attempt uses a fresh session');
+  assert.ok(calls[1].args.includes('--permission-mode') && calls[1].args.includes('plan'), 'fresh retry stays read-only');
+  const log = fs.readFileSync(logFile, 'utf8');
+  assert.match(log, /改用只读新会话重试/);
+  assert.match(log, /Side question 回答/);
   await manager.dispose();
 });
 
@@ -3446,6 +3516,47 @@ test('bridge: a new message from another session/workspace keeps normal queue be
     5000,
     'tasks stopped',
   );
+  await bridge.dispose();
+});
+
+test('bridge: quoting the running task card with an ordinary message becomes a Side question', async () => {
+  const { bridge, mock } = await startBridge({ maxConcurrentTasks: 1 });
+  await mock.injectMessage(incoming('LONG 后台任务'));
+  await waitFor(() => bridge.tasks.latestTask()?.status === 'running', 5000, 'main task running');
+  const main = bridge.tasks.latestTask()!;
+  await waitFor(() => Boolean(bridge.tasks.getTask(main.id)?.cardMessageId), 3000, 'main task card');
+  const cardId = bridge.tasks.getTask(main.id)!.cardMessageId!;
+
+  const before = mock.records.length;
+  await mock.injectMessage({
+    ...incoming('现在合入 main 之前审查都是 codex 做么？'),
+    quotedMessageId: cardId,
+  });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some(
+          (r) =>
+            r.kind === 'patch' &&
+            cardText(r.card).includes('Side question 回答') &&
+            cardText(r.card).includes('合入 main'),
+        ),
+    8000,
+    'quoted running-task message answered as side question',
+  );
+  assert.ok(
+    mock.records
+      .slice(before)
+      .some((r) => r.kind === 'reply' && cardText(r.card).includes(`Side question · 任务 #${main.id} 继续运行`)),
+    'side question ack reply for quoted message',
+  );
+  assert.equal(bridge.tasks.tasks.length, 1, 'quoted running-task message must not create a new task/session');
+  assert.equal(bridge.tasks.counts().queued, 0, 'quoted running-task message must not queue');
+  assert.equal(bridge.tasks.getTask(main.id)?.status, 'running', 'main task keeps running');
+
+  bridge.stopTask(main.id);
+  await waitFor(() => bridge.tasks.getTask(main.id)?.status === 'stopped', 5000, 'main task stopped');
   await bridge.dispose();
 });
 

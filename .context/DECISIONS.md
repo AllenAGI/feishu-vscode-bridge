@@ -295,3 +295,17 @@ Entry format:
 **Context:** 用户纠正：之前把同会话消息改成排队不符合预期，用户要求同工作区同会话前面有任务时，后面新任务当做 Side question；不同工作区/会话保持当前逻辑。
 **Decision:** 同一工作区+同一会话（同 scope/会话，或共享同一 Agent 会话）已有任务运行时，后续普通消息（含进度/状态询问）不再排队，而是作为只读 Side question 立即回答；不同工作区/不同会话保持原任务队列与并发调度逻辑。
 **Trade-offs accepted:** Side question 为只读独立进程，不能修改主任务或文件，回答依赖主任务请求/进度/最近步骤；运行中同会话消息不再入队，若用户想追加执行指令需等主任务结束或换会话/工作区。
+
+## DR-041 — 引用运行中任务卡片发普通消息也走 Side question（v0.26.22） (2026-12-31)
+
+**Status:** Accepted
+**Context:** 用户在 multi_agent_cooperation 引用运行中的任务卡片发普通消息，期望按 v0.26.21 规则走 Side question，但实际走了 `enqueueQuotedFollowup` 变成排队任务；根因是 `handleText` 的 `quotedTask` 分支只对 `isProgressQuestion` 走 Side question，绕过了新增的同工作区/同会话 Side question 判断。
+**Decision:** 在 `handleText` 引用任务分支中，完成工作区校验与控制命令后，若 quoted 任务正在运行，或 quoted 任务所在/当前工作区+会话存在运行中任务（`runningTaskInSameSession`），直接调用 `handleSideQuestion`，不再 `enqueueQuotedFollowup`；无运行中任务时保持原引用 follow-up 队列行为；不同工作区/会话保持原逻辑。
+**Trade-offs accepted:** 引用运行中任务卡片发普通消息不再入队执行而是只读 Side question；需要追加执行指令需等任务结束或另起会话/工作区。本次改动因环境只读尚未 build/test/热拷，待恢复后验证。
+
+## DR-042 — Side question 旧会话上下文超限时改用只读新会话重试（v0.26.23） (2027-01-01)
+
+**Status:** Accepted
+**Context:** 用户反馈 multi_agent_cooperation 群里 Side question 一直没回复结果；复现发现主任务会话上下文 620840 tokens 超过 600000 阈值，Side question 继承父会话被 UserPromptSubmit Hook 拦截，旧代码忽略 context_overflow 并把 init 文案当回答。
+**Decision:** runSideQuestion 识别 context_overflow/blocked_by_hook：先用 --resume/--fork-session 失败后自动去掉 resume 用全新只读 plan 会话重试；parseAgentLine 标记 init 事件，不再把「会话已启动」当回答；只有真实无输出才提示无输出。
+**Trade-offs accepted:** Side question 在父会话已超阈值时丢失父会话完整上下文，只依赖 prompt 中的主任务请求/进度/最近步骤/日志路径和只读文件访问；首次 resume 尝试仍会短暂启动一次。

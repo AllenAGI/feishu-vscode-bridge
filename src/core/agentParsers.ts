@@ -1,6 +1,8 @@
 export interface ParsedAgentLine {
   kind: 'progress' | 'result' | 'error' | 'text' | 'log' | 'hook_stop' | 'context_overflow';
   text?: string;
+  /** True for the "会话已启动" init event (not a real assistant answer). */
+  init?: boolean;
   isError?: boolean;
   /** A candidate final message that may be overwritten by later lines. */
   finalText?: string;
@@ -119,6 +121,7 @@ export function parseClaudeLine(line: string): ParsedAgentLine {
   if (o.type === 'system' && o.subtype === 'init') {
     const out: ParsedAgentLine = {
       kind: 'progress',
+      init: true,
       text: `会话已启动${o.model ? `（${o.model}）` : ''}`,
     };
     if (typeof o.session_id === 'string' && o.session_id) out.sessionId = o.session_id;
@@ -144,7 +147,7 @@ export function parseCodexLine(line: string): ParsedAgentLine {
   if (!o || typeof o !== 'object') return { kind: 'log' };
 
   if (o.type === 'thread.started') {
-    const out: ParsedAgentLine = { kind: 'progress', text: '会话已启动' };
+    const out: ParsedAgentLine = { kind: 'progress', init: true, text: '会话已启动' };
     if (typeof o.thread_id === 'string' && o.thread_id) out.sessionId = o.thread_id;
     return out;
   }
@@ -180,7 +183,7 @@ export function parseAntigravityLine(line: string): ParsedAgentLine {
   }
   if (!o || typeof o !== 'object') return { kind: 'log' };
   if (o.event === 'init') {
-    const out: ParsedAgentLine = { kind: 'progress', text: '会话已启动' };
+    const out: ParsedAgentLine = { kind: 'progress', init: true, text: '会话已启动' };
     const id = o.conversation_id ?? o.init?.conversation_id;
     if (typeof id === 'string' && id) out.sessionId = id;
     return out;

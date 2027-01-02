@@ -1,6 +1,6 @@
 # PROJECT_STATE.md — feishu-vscode-bridge
 
-**Last updated:** 2027-01-01
+**Last updated:** 2027-01-02
 **Owner:** allen
 **Current phase:** Active
 **Current focus:** 上下文超限自动切新会话继续处理（v0.26.18）
@@ -543,3 +543,15 @@ This is the **project-local** handoff state. Global shared rules, cross-project 
 ### 2027-01-01 · claude
 - Did: 修复 Side question 在父会话上下文超阈值时没回复结果（v0.26.23）：parseAgentLine 标记 init；runSideQuestion 识别 context_overflow 后去掉 --resume/--fork-session 用新只读 plan 会话重试，skip init 文案当答案；实测 blocked 复现与 fresh 命令正常；一并验证另一会话未提交的 v0.26.22 引用运行中任务卡片 Side question 改动；npm test 115/115、typecheck、build 通过；dist/daemon.js 已热拷，等 #239 空闲后 daemon 热重启到 0.26.23。
 - Next: 1) 等任务 #239 结束、daemon 热重启到 0.26.23 后在 multi_agent_cooperation 验证 Side question 自动改用新只读会话回复；2) 工作区含 v0.26.22（引用运行中任务卡走 Side question）与 v0.26.23（Side question 超阈值重试）未提交改动，待提交确认卡片点选；3) 清理另一会话留下的 .probe-readonly（如确认无用）。
+
+### 2027-01-01 · claude
+- Did: 按用户点选提交确认卡片：提交 c4ac0fc（v0.26.22–v0.26.23 Side question 引用运行中任务卡片与父会话超阈值重试）并推送到 origin/main；工作区 tracked 改动已提交（.probe-readonly 未跟踪保留）。
+- Next: 1) 等 #239 结束、daemon 空闲热重启到 0.26.23（当前运行 0.26.21）；2) 在 multi_agent_cooperation 验证 Side question 超阈值自动改用新只读会话回复；3) 确认 .probe-readonly 是否可清理。
+
+### 2027-01-02 · claude
+- Did: 新增飞书桥虚拟工作区 dynoptica（/home/allen/workspace/dynoptica）与 legbot_3D_new；/status 已显示两个工作区；dynoptica 已 collab init 并设置 base_branch=dev。
+- Next: 1) 在飞书里 /ws dynoptica 或面板选择 dynoptica 即可派发任务；2) dynoptica 的多 agent 协作默认不自动 push，需要自动合入推送时再授权；3) 继续处理 feishu-bridge 自身待提交任务。
+
+### 2027-01-02 · claude
+- Did: 实现 v0.26.24：Bridge 新增 isSimpleSideQuestion 区分简单提问与改任务指令；同工作区/同会话运行中消息与引用运行中任务卡片消息仅在简单提问时走 Side question，改任务消息正常入队（quoted 走 enqueueQuotedFollowup、普通走 enqueue）；更新 /help、/btw 提示、README 与 2 个测试；npm test 117/117、typecheck、build 通过；dist/daemon.js 已热拷，等 #274 等长任务结束后 daemon 热重启到 0.26.24。
+- Next: 1) 空闲后确认 daemon 热重启到 0.26.24；2) 在 multi_agent_cooperation 验证引用任务卡发改任务消息会排队执行且能修改文件、简单提问仍立即 Side question；3) 工作区 v0.26.24 改动待提交确认卡片点选。

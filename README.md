@@ -31,6 +31,12 @@
   - 飞书桥：`agentParsers.ts` 识别 `blocked_by_hook` 的上下文超限消息（兼容旧格式）为 `context_overflow`；`TaskManager` 收到后不把阻断文案当最终结果，而是在原任务卡里自动启动全新 Claude 会话（不续接旧会话），把用户原始请求、旧会话 token 数/ID 和旧 transcript 路径写进续接 prompt（可被 session alias 识别），新会话完成后在原卡片回传，并在结果开头明确标注「♻️ 旧会话上下文超限（约 N tokens），已自动切换到新会话继续处理」。会话映射更新到新会话，后续引用/续聊自动走新会话；新会话仍被拦截则明确报错而不是展示 hook 文案。
 - 验证：新增 brain defer-switch 测试与飞书桥 parser/TaskManager 自动重试测试；brain `unittest` 103/103、bridge `npm test` 109/109、typecheck、build 通过；版本 0.26.18。
 
+**Side question 只用于简单提问，需要改任务的消息正常入队执行（v0.26.24）**
+
+- 调整：同工作区/同会话有任务运行时，以及引用运行中任务卡片发消息时，只有简单提问/进度询问（如「进度怎么样」「这个参数是啥」「现在合入 main 之前审查都是 codex 做么？」）走只读 Side question；需要修改代码/任务的消息（如「把 low_speed_foot 改成默认」「帮我修一下」「继续完成…」）会作为正常后续任务排队，等当前任务结束后执行，能正常改文件。
+- 实现：`Bridge.isSimpleSideQuestion(text)` 识别进度询问、只读问题与改任务指令（显式动作请求 / 把…改… / 祈使句），`handleText` 普通同会话分支与 quotedTask 分支都据此分流；更新 `/help` 与 `/btw` 用法提示。
+- 验证：新增「引用运行中任务卡片发改任务 → 队列任务」「同会话改任务队列 + 简单提问仍 Side question」测试；`npm test` 117/117、typecheck、build 通过；版本 0.26.24。
+
 **主任务上下文超阈值时 Side question 自动改用新只读会话（v0.26.23）**
 
 - 问题：主任务会话上下文超过阈值（如 620k > 600k tokens）后，Side question 用 `--resume 主会话 --fork-session` 启动会被 UserPromptSubmit Hook 以 `blocked_by_hook` 拦截；`runSideQuestion` 未识别 `context_overflow`，把 init 文案「会话已启动（model）」当成回答，导致卡片只显示/停留在启动文案、拿不到真正结果。

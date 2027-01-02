@@ -309,3 +309,10 @@ Entry format:
 **Context:** 用户反馈 multi_agent_cooperation 群里 Side question 一直没回复结果；复现发现主任务会话上下文 620840 tokens 超过 600000 阈值，Side question 继承父会话被 UserPromptSubmit Hook 拦截，旧代码忽略 context_overflow 并把 init 文案当回答。
 **Decision:** runSideQuestion 识别 context_overflow/blocked_by_hook：先用 --resume/--fork-session 失败后自动去掉 resume 用全新只读 plan 会话重试；parseAgentLine 标记 init 事件，不再把「会话已启动」当回答；只有真实无输出才提示无输出。
 **Trade-offs accepted:** Side question 在父会话已超阈值时丢失父会话完整上下文，只依赖 prompt 中的主任务请求/进度/最近步骤/日志路径和只读文件访问；首次 resume 尝试仍会短暂启动一次。
+
+## DR-043 — Side question 仅用于简单提问，改任务消息正常排队（v0.26.24） (2027-01-02)
+
+**Status:** Accepted
+**Context:** 用户反馈引用会话时如果不仅是简单问题、还需要更改任务，需要能正常更改任务，而不是被当成只读 Side question。
+**Decision:** 同工作区/同会话运行中或引用运行中任务卡片发消息时，只有简单提问/进度询问（isSimpleSideQuestion）走只读 Side question；需要修改任务/文件/代码的指令走正常任务排队（引用则 enqueueQuotedFollowup，普通消息正常 enqueue），等当前任务结束后执行。
+**Trade-offs accepted:** 意图识别采用启发式：显式动作请求/把字句/祈使开头判为改任务；带问号或疑问词的简单问题判为 Side question；极少数混合句可能判断不准，可用 /btw 强制只读或把指令写得更明确。

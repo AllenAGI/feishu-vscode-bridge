@@ -62,7 +62,7 @@ import { byteLength, chunkText, ensureDirSync, firstLine, formatClock, formatDur
 import { normalizeVoiceCommand, transcribeAudioBuffer } from './voice.ts';
 import type { QuotedDeliveryRequest, QuotedDeliveryResult } from './types.ts';
 
-export const BRIDGE_VERSION = '0.26.23';
+export const BRIDGE_VERSION = '0.26.24';
 
 const AGENT_CHOICES = ['claude', 'codex', 'antigravity', 'custom'];
 
@@ -3423,6 +3423,31 @@ export class Bridge {
     return topic.test(s) && ask.test(s);
   }
 
+  /**
+   * Whether a mid-task message is only a read-only question (status/definition/explanation)
+   * that can be answered as a Side question. Messages that ask to change code/tasks/files
+   * (「帮我改…」「把…实现…」「继续…」等) return false and run as normal queued tasks.
+   */
+  private isSimpleSideQuestion(text: string): boolean {
+    const s = String(text ?? '').trim();
+    if (!s || s.startsWith('/')) return false;
+    if (this.isProgressQuestion(s)) return true;
+    if (/^(?:现在|目前|当前|最新)?(?:的)?(?:任务)?(?:进度|状态|进展|情况|结果)[?？!！。]*$/.test(s)) return true;
+    const explicitActionRequest =
+      /(?:帮我|帮忙|麻烦|请(?!问)|替我)\s*(?:把|将|改|修改|修|加|添加|新增|删|删除|去掉|移除|更新|重构|优化|调整|替换|提交|推送|合入|合并|部署|发布|安装|升级|回滚|停止|停掉|重启|创建|新建|生成|写入|导入|导出|实现|修复|跑|重跑|执行|运行|继续|完成|处理|选)/;
+    const imperativeStart =
+      /^(?:继续|开始|执行|运行|跑|重跑|实现|修复|修改|改|添加|新增|加上|删除|删掉|去掉|移除|更新|重构|优化|调整|替换|提交|推送|合并|合入|部署|发布|安装|升级|回滚|停止|停掉|重启|创建|新建|生成|写入|导入|导出|写|选|把|将)/;
+    const coverbChange = /(?:把|将).{0,120}(?:改|加|删|移|换|修|更新|替换|放到|移到|写到|去掉|加上)/;
+    if (explicitActionRequest.test(s) || imperativeStart.test(s) || coverbChange.test(s)) return false;
+    const questionLike =
+      /[?？]\s*$/.test(s) ||
+      /(?:吗|么|呢)[?？!！。]*$/.test(s) ||
+      /(?:是什么|是啥|啥意思|什么意思|为什么|为啥|怎么|如何|哪|谁|几|多少|是否|有没有|是不是|能不能|可不可以|对不对|怎么样|干嘛|解释|说明|分析|介绍|确认|查一下|看看)/.test(
+        s,
+      );
+    return questionLike;
+  }
+
   /** The task currently running in this chat / topic scope (for side questions). */
   private runningTaskForChat(msg: IncomingMessage, scope: string): Task | undefined {
     const running = this.tasks.tasks.filter((t) => t.status === 'running');
@@ -3651,7 +3676,7 @@ export class Bridge {
           msg,
           textCard(
             '💬 Side question 用法',
-            '写 `/btw <问题>` 或 `btw <问题>` 可以在任务继续运行时只读提问；同一工作区/同一会话有任务运行时，普通消息和进度/状态询问都会自动走 Side question 并返回当前进度；不同工作区/会话仍按正常任务排队或并行。',
+            '写 `/btw <问题>` 或 `btw <问题>` 可以在任务继续运行时只读提问；同一工作区/同一会话有任务运行时，简单提问和进度/状态询问会自动走 Side question，需要修改任务/文件的消息会作为正常任务排队执行；不同工作区/会话仍按正常任务排队或并行。',
             'blue',
           ),
         );
@@ -3697,8 +3722,9 @@ export class Bridge {
         await this.handleCommand(msg, natural, quotedTask);
         return;
       }
-      // Quoting a task card while a task is running in the same workspace/session
-      // must also become a read-only Side question (not a queued follow-up task).
+      // Quoting a task card while a task is running in the same workspace/session:
+      // simple read-only questions become Side questions, but messages that ask to
+      // change the task/files still queue as a normal follow-up task.
       const quotedFresh = this.tasks.getTask(quotedTask.id) ?? quotedTask;
       const runningForQuote =
         quotedFresh.status === 'running'
@@ -3708,7 +3734,7 @@ export class Bridge {
               quotedFresh.workspace,
               quotedFresh.agent,
             ) ?? this.runningTaskInSameSession(scope, quotedFresh.workspace, quotedFresh.agent));
-      if (runningForQuote) {
+      if (runningForQuote && this.isSimpleSideQuestion(text)) {
         await this.handleSideQuestion(msg, text, runningForQuote);
         return;
       }
@@ -3819,10 +3845,10 @@ export class Bridge {
     // auto-switched after a context overflow, follow the alias to its live successor
     // instead of resuming the blocked old transcript.
     this.refreshWorkspaceSessionAlias(scope, workspace.path, agent);
-    // Same workspace + same session with a task already running: treat the new
-    // message as a read-only Side question instead of queuing another task.
+    // Same workspace + same session with a task already running: simple questions
+    // become read-only Side questions; change requests still queue as normal tasks.
     const runningSameSession = this.runningTaskInSameSession(scope, workspace.path, agent);
-    if (runningSameSession) {
+    if (runningSameSession && this.isSimpleSideQuestion(text)) {
       await this.handleSideQuestion(msg, text, runningSameSession);
       return;
     }

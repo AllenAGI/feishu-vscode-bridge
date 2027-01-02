@@ -3560,6 +3560,77 @@ test('bridge: quoting the running task card with an ordinary message becomes a S
   await bridge.dispose();
 });
 
+test('bridge: quoting a running task card with a change request queues a normal task', async () => {
+  const { bridge, mock } = await startBridge({ maxConcurrentTasks: 1 });
+  await mock.injectMessage(incoming('LONG 后台任务'));
+  await waitFor(() => bridge.tasks.latestTask()?.status === 'running', 5000, 'main task running');
+  const main = bridge.tasks.latestTask()!;
+  await waitFor(() => Boolean(bridge.tasks.getTask(main.id)?.cardMessageId), 3000, 'main task card');
+  const cardId = bridge.tasks.getTask(main.id)!.cardMessageId!;
+
+  const before = mock.records.length;
+  await mock.injectMessage({
+    ...incoming('帮我把 low_speed_foot 改成默认并提交'),
+    quotedMessageId: cardId,
+  });
+  await waitFor(() => bridge.tasks.tasks.length === 2, 5000, 'quoted change task enqueued');
+  const follow = bridge.tasks.tasks[1];
+  assert.equal(follow.prompt, '帮我把 low_speed_foot 改成默认并提交');
+  assert.equal(follow.workspace, main.workspace);
+  assert.equal(follow.status, 'queued');
+  assert.equal(follow.resumeSessionId, main.sessionId);
+  assert.ok(
+    !mock.records.slice(before).some((r) => cardText(r.card).includes('Side question')),
+    'a change request must not become a read-only Side question',
+  );
+  bridge.stopTask(main.id);
+  bridge.stopTask(follow.id);
+  await waitFor(
+    () => bridge.tasks.getTask(main.id)?.status === 'stopped' && bridge.tasks.getTask(follow.id)?.status === 'stopped',
+    5000,
+    'tasks stopped',
+  );
+  await bridge.dispose();
+});
+
+test('bridge: same-session change request while running queues a normal task, simple question stays Side question', async () => {
+  const { bridge, mock } = await startBridge({ maxConcurrentTasks: 1 });
+  await mock.injectMessage(incoming('LONG 后台任务'));
+  await waitFor(() => bridge.tasks.latestTask()?.status === 'running', 5000, 'main task running');
+  const main = bridge.tasks.latestTask()!;
+
+  const before = mock.records.length;
+  await mock.injectMessage(incoming('把 motion_terrain 的 low_speed_foot 改成默认开启'));
+  await waitFor(() => bridge.tasks.tasks.length === 2, 5000, 'change request task enqueued');
+  const follow = bridge.tasks.tasks[1];
+  assert.equal(follow.status, 'queued');
+  assert.equal(follow.workspace, main.workspace);
+  assert.ok(
+    !mock.records.slice(before).some((r) => cardText(r.card).includes('Side question')),
+    'change request must queue as a normal task',
+  );
+
+  const beforeQuestion = mock.records.length;
+  await mock.injectMessage(incoming('现在进度怎么样？'));
+  await waitFor(
+    () =>
+      mock.records
+        .slice(beforeQuestion)
+        .some((r) => r.kind === 'reply' && cardText(r.card).includes(`Side question · 任务 #${main.id} 继续运行`)),
+    5000,
+    'simple question still becomes side question',
+  );
+  assert.equal(bridge.tasks.tasks.length, 2, 'simple question does not enqueue another task');
+  bridge.stopTask(main.id);
+  bridge.stopTask(follow.id);
+  await waitFor(
+    () => bridge.tasks.getTask(main.id)?.status === 'stopped' && bridge.tasks.getTask(follow.id)?.status === 'stopped',
+    5000,
+    'tasks stopped',
+  );
+  await bridge.dispose();
+});
+
 test('bridge: explicit /btw or btw triggers a side question without queueing', async () => {
   const { bridge, mock } = await startBridge({ maxConcurrentTasks: 1 });
   await mock.injectMessage(incoming('LONG 后台任务'));

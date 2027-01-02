@@ -3560,6 +3560,55 @@ test('bridge: quoting the running task card with an ordinary message becomes a S
   await bridge.dispose();
 });
 
+test('bridge: quoting the running task card with 「进度播报」 becomes a Side question', async () => {
+  const { bridge, mock } = await startBridge({ maxConcurrentTasks: 1 });
+  await mock.injectMessage(incoming('LONG 后台任务'));
+  await waitFor(() => bridge.tasks.latestTask()?.status === 'running', 5000, 'main task running');
+  const main = bridge.tasks.latestTask()!;
+  await waitFor(() => Boolean(bridge.tasks.getTask(main.id)?.cardMessageId), 3000, 'main task card');
+  const cardId = bridge.tasks.getTask(main.id)!.cardMessageId!;
+
+  const before = mock.records.length;
+  await mock.injectMessage({ ...incoming('进度播报'), quotedMessageId: cardId });
+  await waitFor(
+    () =>
+      mock.records
+        .slice(before)
+        .some(
+          (r) =>
+            r.kind === 'patch' &&
+            cardText(r.card).includes('Side question 回答') &&
+            cardText(r.card).includes('进度播报'),
+        ),
+    8000,
+    'quoted 「进度播报」 answered as side question',
+  );
+  assert.equal(bridge.tasks.tasks.length, 1, 'quoted 「进度播报」 must not create a new task');
+  assert.equal(bridge.tasks.counts().queued, 0, 'quoted 「进度播报」 must not queue');
+
+  const beforePlain = mock.records.length;
+  await mock.injectMessage(incoming('播报一下当前进度'));
+  await waitFor(
+    () =>
+      mock.records
+        .slice(beforePlain)
+        .some(
+          (r) =>
+            r.kind === 'patch' &&
+            cardText(r.card).includes('Side question 回答') &&
+            cardText(r.card).includes('播报一下当前进度'),
+        ),
+    8000,
+    'plain progress broadcast request answered as side question',
+  );
+  assert.equal(bridge.tasks.tasks.length, 1, 'plain progress broadcast request must not queue');
+  assert.equal(bridge.tasks.counts().queued, 0, 'plain progress broadcast request must not queue');
+
+  bridge.stopTask(main.id);
+  await waitFor(() => bridge.tasks.getTask(main.id)?.status === 'stopped', 5000, 'main task stopped');
+  await bridge.dispose();
+});
+
 test('bridge: quoting a running task card with a change request queues a normal task', async () => {
   const { bridge, mock } = await startBridge({ maxConcurrentTasks: 1 });
   await mock.injectMessage(incoming('LONG 后台任务'));

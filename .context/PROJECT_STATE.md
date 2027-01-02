@@ -3,7 +3,7 @@
 **Last updated:** 2027-01-02
 **Owner:** allen
 **Current phase:** Active
-**Current focus:** 上下文超限自动切新会话继续处理（v0.26.18）
+**Current focus:** Side question 进度播报识别（v0.26.25）
 
 This is the **project-local** handoff state. Global shared rules, cross-project decisions/lessons and the skill hub live under `~/.agents/brain/` (read `~/.agents/brain/AGENTS.md` first). Read this file at session start and append a handoff at session end with `brain handoff --project . --agent <name> --did "..." --next "..."`.
 
@@ -555,3 +555,11 @@ This is the **project-local** handoff state. Global shared rules, cross-project 
 ### 2027-01-02 · claude
 - Did: 实现 v0.26.24：Bridge 新增 isSimpleSideQuestion 区分简单提问与改任务指令；同工作区/同会话运行中消息与引用运行中任务卡片消息仅在简单提问时走 Side question，改任务消息正常入队（quoted 走 enqueueQuotedFollowup、普通走 enqueue）；更新 /help、/btw 提示、README 与 2 个测试；npm test 117/117、typecheck、build 通过；dist/daemon.js 已热拷，等 #274 等长任务结束后 daemon 热重启到 0.26.24。
 - Next: 1) 空闲后确认 daemon 热重启到 0.26.24；2) 在 multi_agent_cooperation 验证引用任务卡发改任务消息会排队执行且能修改文件、简单提问仍立即 Side question；3) 工作区 v0.26.24 改动待提交确认卡片点选。
+
+### 2027-01-02 · claude
+- Did: 按用户点选提交确认卡片：提交 e288083（v0.26.24 Side question 仅用于简单提问，改任务消息正常入队）并推送到 origin/main；工作区 tracked 干净（.probe-readonly 未跟踪保留）。
+- Next: 1) 空闲后确认 daemon 热重启到 0.26.24；2) 在 multi_agent_cooperation 验证引用任务卡/同会话改任务正常入队执行、简单提问仍走 Side question；3) 确认 .probe-readonly 可清理。
+
+### 2027-01-02 · claude
+- Did: 修复引用/同会话发送「进度播报」被入队而非 Side question（v0.26.25）：isProgressQuestion 补充「进度播报/播报进度/播报一下当前进度/汇报一下/进度同步下/查一下进度」等进度播报祈使句式；新增引用任务卡与同会话回归测试；npm test 118/118、typecheck、build 通过；README/版本 0.26.25；dist/daemon.js 已热拷扩展目录；已取消误入队的任务 #280。
+- Next: 1) 等运行中任务 #279 结束后确认 daemon 自动热重启到 0.26.25；2) 在 legbot 引用运行中任务卡片发「进度播报」验证走 Side question 不排队；3) 工作区 v0.26.25 改动待提交确认。

@@ -62,7 +62,7 @@ import { byteLength, chunkText, ensureDirSync, firstLine, formatClock, formatDur
 import { normalizeVoiceCommand, transcribeAudioBuffer } from './voice.ts';
 import type { QuotedDeliveryRequest, QuotedDeliveryResult } from './types.ts';
 
-export const BRIDGE_VERSION = '0.26.24';
+export const BRIDGE_VERSION = '0.26.25';
 
 const AGENT_CHOICES = ['claude', 'codex', 'antigravity', 'custom'];
 
@@ -3417,6 +3417,20 @@ export class Bridge {
     const s = String(text ?? '').trim();
     if (!s || s.length > 160 || s.startsWith('/')) return false;
     if (/^(?:现在|目前|当前|最新)?(?:的)?(?:进度|状态|进展|情况|结果)[?？!！。]*$/.test(s)) return true;
+    // Progress-broadcast imperatives / requests, e.g. 「进度播报」「播报进度」「汇报一下进度」
+    // 「进度同步下」「播报一下」, are read-only status checks just like 「进度怎么样」.
+    const progressNoun = '(?:进度|进展|状态|情况|结果)';
+    const broadcastVerb = '(?:播报|汇报|报告|同步|刷新|刷|报|说|发|更新|看|查看|查)';
+    const broadcastSuffix = '(?:一下|下|个)?';
+    const pose = '[?？!！。～~]*';
+    if (
+      new RegExp(
+        `^(?:请|麻烦|帮我)?(?:${progressNoun}${broadcastVerb}${broadcastSuffix}|${broadcastVerb}${broadcastSuffix}(?:当前|现在|目前|最新)?(?:的)?(?:任务)?${progressNoun})${pose}$`,
+      ).test(s) ||
+      /^(?:请|麻烦|帮我)?(?:播报|汇报|报告|报)(?:一下|下)[?？!！。～~]*$/.test(s)
+    ) {
+      return true;
+    }
     const topic =
       /(?:进度|进展|做到哪|到哪一步|跑到哪|跑完|完成|结束|有结果|结果|怎么样|啥情况|什么情况|状态|还要多久|还剩|多少轮|第几轮|卡住|还在跑|进行到)/;
     const ask = /(?:[?？]|吗|呢|么|没(?:有)?$|怎么样|如何|多少|几轮|第几|多久|啥|什么|是否|有没有|到哪|什么时候)/;

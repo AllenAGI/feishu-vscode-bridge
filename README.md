@@ -23,6 +23,12 @@
 - 当前示例：`film.mp4` → `http://192.168.1.5:18793/_files/studio5-CW3Rrm/director/53bdc6b946eda5/film.mp4`；新增根目录只需在 `mobile-lan.json` 的 `files.roots` 里加路径并重载代理服务（`systemctl --user restart feishu-bridge-mobile-proxy`）。
 - 说明：Hook 脚本位于热生效层，已有的完成通知链路立即生效；任务卡片/日志的改写与 v0.23+ daemon 模式随重载后的新扩展生效。
 
+**引用运行中任务卡片说「进度播报」走 Side question（v0.26.25）**
+
+- 问题：任务运行中引用任务卡片发「进度播报」时，`isProgressQuestion` 只识别「进度怎么样」「进度呢」等问句，以及要求时间/状态助词的问法，没有识别「进度播报」「播报进度」「播报一下」这类祈使式进度请求，结果被当作改任务/普通消息入队排队。
+- 修复：`isProgressQuestion` 补充进度播报祈使句式识别（如「进度播报」「播报一下当前进度」「汇报一下进度」「进度同步下」「查一下进度」），引用运行中任务卡片和同会话普通消息都会按只读 Side question 回答，不再排队。
+- 验证：新增引用任务卡片发「进度播报」、同会话发「播报一下当前进度」走 Side question 的回归测试；`npm test` 118/118、typecheck、build 通过；版本 0.26.25。
+
 **上下文超限自动切新会话继续执行并回传结果（v0.26.18）**
 
 - 问题：旧会话达到上下文阈值时，brain 的 `UserPromptSubmit` hook 返回 `blocked_by_hook`，飞书桥把这个阻断文案直接当成任务结果发回，没有自动用新会话继续处理；而且后台桥任务被误判成 VS Code origin，brain 尝试找不存在的 VS Code 窗口切会话并反复失败。
